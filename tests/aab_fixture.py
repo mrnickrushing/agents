@@ -94,9 +94,16 @@ def write_aab(
         for abi in abis:
             z.writestr(f"base/lib/{abi}/libmain.so", b"so")
         if signed:
+            import base64
+            import hashlib
+
+            mf = b"Manifest-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: x\r\n"
+            digest = base64.b64encode(hashlib.sha256(mf).digest())
+            z.writestr("META-INF/MANIFEST.MF", mf)
             z.writestr(
-                "META-INF/MANIFEST.MF",
-                b"Manifest-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: x\r\n",
+                "META-INF/UPLOAD.SF",
+                b"Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: "
+                + digest
+                + b"\r\n",
             )
-            z.writestr("META-INF/UPLOAD.SF", b"Signature-Version: 1.0\r\n")
             z.writestr("META-INF/UPLOAD.RSA", b"sig")

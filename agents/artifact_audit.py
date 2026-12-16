@@ -182,25 +182,49 @@ def _int(value: str) -> Optional[int]:
 
 
 def _signature_complete(z: zipfile.ZipFile, names: List[str]) -> bool:
-    """A JAR signature: MANIFEST.MF listing the base manifest, a signature
-    file (.SF) and a non-empty signature block (.RSA/.EC/.DSA). Presence is
-    checked, not cryptography: Play verifies the key on upload."""
+    """A JAR signature that hangs together: for some signer X, a non-empty
+    X.RSA/.EC/.DSA block, an X.SF whose `*-Digest-Manifest` matches this
+    MANIFEST.MF, and a MANIFEST.MF that lists the base manifest. The block's
+    cryptography isn't verified here; Play checks the key on upload."""
+    import base64
+    import hashlib
+
     info = {i.filename: i for i in z.infolist()}
-    blocks = [
-        n
-        for n in names
-        if re.match(r"META-INF/[^/]+\.(RSA|EC|DSA)$", n, re.IGNORECASE)
-        and info[n].file_size > 0
-    ]
-    sfs = [n for n in names if re.match(r"META-INF/[^/]+\.SF$", n, re.IGNORECASE)]
-    if not blocks or not sfs or "META-INF/MANIFEST.MF" not in info:
+    if "META-INF/MANIFEST.MF" not in info:
         return False
     try:
-        mf = z.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
-    except (zipfile.BadZipFile, OSError):
+        mf_bytes = z.read("META-INF/MANIFEST.MF")
+    except (zipfile.BadZipFile, OSError, EOFError):
         return False
-    unfolded = mf.replace("\r\n ", "").replace("\n ", "")
-    return "base/manifest/AndroidManifest.xml" in unfolded
+    unfolded = (
+        mf_bytes.decode("utf-8", "replace").replace("\r\n ", "").replace("\n ", "")
+    )
+    if "base/manifest/AndroidManifest.xml" not in unfolded:
+        return False
+    digests = {
+        "SHA-256": base64.b64encode(hashlib.sha256(mf_bytes).digest()).decode(),
+        "SHA1": base64.b64encode(hashlib.sha1(mf_bytes).digest()).decode(),
+        "SHA-1": base64.b64encode(hashlib.sha1(mf_bytes).digest()).decode(),
+    }
+    for name in names:
+        m = re.match(r"META-INF/([^/]+)\.(RSA|EC|DSA)$", name, re.IGNORECASE)
+        if not m or info[name].file_size == 0:
+            continue
+        sf = next(
+            (n for n in names if n.upper() == f"META-INF/{m.group(1)}.SF".upper()), None
+        )
+        if not sf:
+            continue
+        try:
+            sf_text = z.read(sf).decode("utf-8", "replace")
+        except (zipfile.BadZipFile, OSError, EOFError):
+            continue
+        for algo, value in re.findall(
+            r"^([A-Z0-9-]+)-Digest-Manifest:\s*(\S+)", sf_text, re.MULTILINE
+        ):
+            if digests.get(algo.upper()) == value:
+                return True
+    return False
 
 
 def audit_aab(
@@ -517,13 +541,16 @@ def audit_ios_build(
         pbx = ""
         for n in names:
             if n.endswith(".xcodeproj/project.pbxproj"):
-                pbx += z.read(n).decode("utf-8", "replace")
+                try:
+                    pbx += z.read(n).decode("utf-8", "replace")
+                except (zipfile.BadZipFile, OSError, EOFError):
+                    pass
         entitlements = ""
         for n in names:
             if n.endswith(("archived-expanded-entitlements.xcent", ".entitlements")):
                 try:
                     entitlements += z.read(n).decode("utf-8", "replace")
-                except KeyError:
+                except (KeyError, zipfile.BadZipFile, OSError, EOFError):
                     pass
     if plist is None:
         return _report(
@@ -557,7 +584,8 @@ def audit_ios_build(
         ("CFBundleShortVersionString", "version"),
         ("CFBundleVersion", "build number"),
     ):
-        if not str(plist.get(key, "")).strip():
+        value = plist.get(key)
+        if not isinstance(value, str) or not value.strip():
             findings.append(
                 _finding(
                     "HIGH",
@@ -565,6 +593,20 @@ def audit_ios_build(
                     where,
                     f"Info.plist has no {key} ({label}); App Store Connect refuses the upload",
                     "Rebuild from a project with the identity set",
+                )
+            )
+    for expected_value, actual, label in (
+        (expected_version, version, "version"),
+        (expected_build, build, "build number"),
+    ):
+        if expected_value and _unresolved(actual):
+            findings.append(
+                _finding(
+                    "HIGH",
+                    "ios_identity_unverified",
+                    where,
+                    f"The {label} is the unresolved placeholder {actual}, so it can't be checked against {expected_value}",
+                    "Pass the .ipa, or an export whose Xcode project sets it for the app target",
                 )
             )
     if expected_bundle_id and _unresolved(bundle_id):
@@ -675,14 +717,17 @@ def audit_ios_build(
 
 def resolve_eas_profile(eas: Dict[str, Any], profile: str) -> Dict[str, Any]:
     """An eas.json build profile with its `extends` chain applied."""
-    builds = eas.get("build") or {}
+    builds = eas.get("build") if isinstance(eas, dict) else {}
+    builds = builds if isinstance(builds, dict) else {}
     seen: List[str] = []
     chain: List[Dict[str, Any]] = []
     name = profile
     while name and name in builds and name not in seen:
         seen.append(name)
-        chain.append(builds[name] or {})
-        name = (builds[name] or {}).get("extends", "")
+        layer = builds[name] if isinstance(builds[name], dict) else {}
+        chain.append(layer)
+        parent = layer.get("extends", "")
+        name = parent if isinstance(parent, str) else ""
     resolved: Dict[str, Any] = {}
     for layer in reversed(chain):
         for key, value in layer.items():
@@ -725,10 +770,10 @@ def audit_expo_updates(
     if package_json:
         try:
             pkg = json.loads(package_json)
-            deps = {
-                **(pkg.get("dependencies") or {}),
-                **(pkg.get("devDependencies") or {}),
-            }
+            if isinstance(pkg, dict):
+                for key in ("dependencies", "devDependencies"):
+                    if isinstance(pkg.get(key), dict):
+                        deps.update(pkg[key])
         except json.JSONDecodeError:
             pass
     uses_updates = "expo-updates" in deps or bool(expo.get("updates"))
@@ -764,7 +809,7 @@ def audit_expo_updates(
     if updates.get("enabled") is False:
         findings.append(
             _finding(
-                "MEDIUM",
+                "HIGH",
                 "expo_updates_disabled",
                 "app.json",
                 "expo-updates is installed but updates.enabled is false, so no build will apply OTA updates",
@@ -787,10 +832,23 @@ def audit_expo_updates(
             eas = json.loads(eas_json)
         except json.JSONDecodeError:
             eas = {}
+        if not isinstance(eas, dict) or not isinstance(eas.get("build"), dict):
+            eas = {"build": {}}
         channels: Dict[str, str] = {}
         for name in eas.get("build") or {}:
             profile = resolve_eas_profile(eas, name)
             channel = profile.get("channel", "")
+            if not isinstance(channel, str):
+                findings.append(
+                    _finding(
+                        "MEDIUM",
+                        "expo_channel_invalid",
+                        "eas.json",
+                        f"Build profile '{name}' has a channel that isn't a string",
+                        "Set the channel to a name",
+                    )
+                )
+                channel = ""
             channels[name] = channel
             if (
                 not channel

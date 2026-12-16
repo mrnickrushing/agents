@@ -375,3 +375,86 @@ def test_expo_per_platform_runtime_and_disabled_updates():
     assert "expo_updates_disabled" in _rules(
         audit_expo_updates(json.dumps(off), "", pkg)
     )
+
+
+# ── Review round 2 (PR #77) ────────────────────────────────────────────────
+
+
+def test_signature_needs_matching_sf_digest(tmp_path):
+    import base64
+    import hashlib
+
+    mf = b"Manifest-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: x\r\n"
+    good_sf = (
+        b"Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: "
+        + base64.b64encode(hashlib.sha256(mf).digest())
+        + b"\r\n"
+    )
+
+    def bundle(path, sf_name, sf, block_name, block=b"sig"):
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("base/manifest/AndroidManifest.xml", manifest())
+            z.writestr("base/lib/arm64-v8a/libmain.so", b"so")
+            z.writestr("META-INF/MANIFEST.MF", mf)
+            z.writestr(sf_name, sf)
+            z.writestr(block_name, block)
+
+    bundle(tmp_path / "ok.aab", "META-INF/UP.SF", good_sf, "META-INF/UP.RSA")
+    assert audit_aab(str(tmp_path / "ok.aab"))["signed"]
+    bundle(tmp_path / "empty.aab", "META-INF/OTHER.SF", b"", "META-INF/CERT.RSA")
+    assert not audit_aab(str(tmp_path / "empty.aab"))["signed"]
+    bundle(tmp_path / "pair.aab", "META-INF/OTHER.SF", good_sf, "META-INF/CERT.RSA")
+    assert not audit_aab(str(tmp_path / "pair.aab"))["signed"]
+    bad_sf = good_sf.replace(b"Manifest: ", b"Manifest: AAAA")
+    bundle(tmp_path / "digest.aab", "META-INF/UP.SF", bad_sf, "META-INF/UP.RSA")
+    assert not audit_aab(str(tmp_path / "digest.aab"))["signed"]
+
+
+def test_ios_identity_types_and_unresolved_version(tmp_path):
+    _ipa(
+        tmp_path / "types.ipa",
+        {
+            "CFBundleIdentifier": ["a"],
+            "CFBundleShortVersionString": True,
+            "CFBundleVersion": {},
+        },
+    )
+    rules = [f["rule"] for f in audit_artifact(str(tmp_path / "types.ipa"))["findings"]]
+    assert rules.count("ios_missing_identity") == 3
+    with zipfile.ZipFile(tmp_path / "ph.zip", "w") as z:
+        z.writestr(
+            "ios/Info.plist",
+            plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "a.b",
+                    "CFBundleShortVersionString": "$(MARKETING_VERSION)",
+                    "CFBundleVersion": "$(CURRENT_PROJECT_VERSION)",
+                    "ITSAppUsesNonExemptEncryption": False,
+                }
+            ),
+        )
+    report = audit_artifact(
+        str(tmp_path / "ph.zip"), expected_version="1.0", expected_build="5"
+    )
+    assert [f["rule"] for f in report["findings"]].count("ios_identity_unverified") == 2
+
+
+def test_more_malformed_inputs(tmp_path):
+    assert audit_expo_updates(json.dumps({"expo": {}}), "[]", "[]")["findings"] == []
+    eas = {"build": {"production": {"channel": {"x": 1}}}}
+    pkg = json.dumps({"dependencies": {"expo-updates": "1"}})
+    app = json.dumps(
+        {"expo": {"runtimeVersion": {"policy": "fingerprint"}, "updates": {"url": "u"}}}
+    )
+    assert "expo_channel_invalid" in _rules(
+        audit_expo_updates(app, json.dumps(eas), pkg)
+    )
+    off = json.dumps(
+        {
+            "expo": {
+                "runtimeVersion": {"policy": "fingerprint"},
+                "updates": {"url": "u", "enabled": False},
+            }
+        }
+    )
+    assert audit_expo_updates(off, "", pkg)["ready"] is False
