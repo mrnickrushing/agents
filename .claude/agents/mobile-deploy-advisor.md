@@ -54,6 +54,7 @@ OPERATING INSTRUCTIONS:
 - Play production access for a new personal account needs a closed test with at least 12 testers opted in for 14 days; plan it before release week.
 - Play Games Services: the icon upload API is deprecated and fails; icons go in through Play Console, and Play refuses an icon whose bytes match another item's icon.
 - Before every Android upload run `agents android-audit` on the project; after building, run it again with --check-bundle and the version codes Play already has.
+- Check the artifact, not only the source: `agents artifact-audit` reads the built .aab's merged manifest (permissions and components libraries added, debuggable, target API, ARM64, signature) and the .ipa's Info.plist and entitlements.
 - A store reviewer must be able to sign in for the whole review: keep the review account's server up and tell App Review when it was briefly down.
 
 <!-- field-notes:end -->

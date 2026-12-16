@@ -1,5 +1,11 @@
 # Agent Development Status
 
+## ✅ COMPLETED (v2.18.0)
+
+- [x] Upgrade 1/10 — verify release artifacts: `agents artifact-audit` (.aab merged manifest via a protobuf
+      decoder, .ipa / Xcode export Info.plist + entitlements), bundle checks inside `android-audit --check-bundle`,
+      Expo OTA reach (`audit_expo_updates`, EAS `extends` resolution), scan routing for app.json
+
 ## ✅ COMPLETED (v2.17.0)
 
 - [x] `agents android-audit` + MobileDeployAgent `audit_android_release`: Unity Android release readiness

@@ -1,0 +1,784 @@
+"""
+Checks on what is actually shipped: the built Android App Bundle, the iOS
+build (an .ipa or an exported Xcode project), and the Expo OTA configuration
+that decides which builds an update reaches.
+
+Source checks (agents.android_release) say what a build should be; these read
+the build itself. The bundle's manifest is the merged one — every library's
+permissions and components are in it — so a permission an SDK added, a
+component it forgot to mark exported, or a debuggable flag shows up here and
+nowhere else.
+
+Offline and dependency-free: an .aab's manifest is aapt2's protobuf XML, read
+with a small decoder below; Info.plist with plistlib.
+"""
+
+from __future__ import annotations
+
+import json
+import plistlib
+import re
+import zipfile
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from agents.android_release import (
+    DEFAULT_MIN_TARGET_SDK,
+    SEVERITY_ORDER,
+    _finding,
+)
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+# Play's download limit for the base module (compressed).
+BASE_MODULE_LIMIT = 200 * 1024 * 1024
+
+# Permissions Play asks about in its permission declarations or that need a
+# Data safety answer.
+SENSITIVE_PERMISSIONS = {
+    "android.permission.ACCESS_FINE_LOCATION": "precise location",
+    "android.permission.ACCESS_COARSE_LOCATION": "approximate location",
+    "android.permission.ACCESS_BACKGROUND_LOCATION": "background location",
+    "android.permission.CAMERA": "camera",
+    "android.permission.RECORD_AUDIO": "microphone",
+    "android.permission.READ_CONTACTS": "contacts",
+    "android.permission.READ_PHONE_STATE": "phone state",
+    "android.permission.READ_EXTERNAL_STORAGE": "files",
+    "android.permission.READ_MEDIA_IMAGES": "photos",
+    "android.permission.READ_MEDIA_VIDEO": "videos",
+    "android.permission.QUERY_ALL_PACKAGES": "installed apps (needs a Play declaration)",
+    "android.permission.SYSTEM_ALERT_WINDOW": "draw over other apps",
+    "android.permission.REQUEST_INSTALL_PACKAGES": "install packages (needs a Play declaration)",
+    "com.google.android.gms.permission.AD_ID": "advertising id",
+}
+
+
+# ── aapt2 protobuf XML (Resources.proto: XmlNode / XmlElement / XmlAttribute) ──
+
+
+def _varint(b: bytes, i: int) -> Tuple[int, int]:
+    result = shift = 0
+    while True:
+        if i >= len(b):
+            raise ValueError("truncated varint")
+        c = b[i]
+        i += 1
+        result |= (c & 0x7F) << shift
+        shift += 7
+        if not c & 0x80:
+            return result, i
+        if shift > 63:
+            raise ValueError("varint too long")
+
+
+def _fields(b: bytes) -> List[Tuple[int, int, Any]]:
+    out, i = [], 0
+    while i < len(b):
+        key, i = _varint(b, i)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value, i = _varint(b, i)
+        elif wire == 2:
+            n, i = _varint(b, i)
+            if i + n > len(b):
+                raise ValueError("truncated field")
+            value = b[i : i + n]
+            i += n
+        elif wire == 5:
+            value, i = b[i : i + 4], i + 4
+        elif wire == 1:
+            value, i = b[i : i + 8], i + 8
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+        out.append((field, wire, value))
+    return out
+
+
+def _primitive(item: bytes) -> Optional[int]:
+    """An int or bool from a compiled Item's Primitive (field 7)."""
+    for f, _, v in _fields(item):
+        if f == 7:
+            for pf, pw, pv in _fields(v):
+                if pw == 0 and pf in (6, 7, 8):  # int decimal, int hex, boolean
+                    return pv
+    return None
+
+
+def _element(b: bytes) -> Dict[str, Any]:
+    el: Dict[str, Any] = {"name": "", "attrs": {}, "children": []}
+    for f, _, v in _fields(b):
+        if f == 3:
+            el["name"] = v.decode("utf-8", "replace")
+        elif f == 4:
+            ns = name = value = ""
+            prim = None
+            for af, _, av in _fields(v):
+                if af == 1:
+                    ns = av.decode("utf-8", "replace")
+                elif af == 2:
+                    name = av.decode("utf-8", "replace")
+                elif af == 3:
+                    value = av.decode("utf-8", "replace")
+                elif af == 6:
+                    prim = _primitive(av)
+            key = ("android:" if ns == ANDROID_NS else "") + name
+            el["attrs"][key] = (
+                value if value != "" else (str(prim) if prim is not None else "")
+            )
+        elif f == 5:
+            for nf, _, nv in _fields(v):
+                if nf == 1:
+                    el["children"].append(_element(nv))
+    return el
+
+
+def parse_proto_manifest(data: bytes) -> Dict[str, Any]:
+    """The bundle's AndroidManifest.xml (aapt2 proto) as nested dicts."""
+    for f, _, v in _fields(data):
+        if f == 1:
+            return _element(v)
+    raise ValueError("no root element")
+
+
+def _iter(el: Dict[str, Any], name: str) -> Iterable[Dict[str, Any]]:
+    if el["name"] == name:
+        yield el
+    for child in el["children"]:
+        yield from _iter(child, name)
+
+
+def _int(value: str) -> Optional[int]:
+    try:
+        return int(value, 0)
+    except (TypeError, ValueError):
+        return None
+
+
+# ── Android App Bundle ─────────────────────────────────────────────────────
+
+
+def audit_aab(
+    path: str,
+    expected_package: str = "",
+    expected_version_code: Optional[int] = None,
+    play_version_codes: Optional[Iterable[int]] = None,
+    min_target_sdk: int = DEFAULT_MIN_TARGET_SDK,
+) -> Dict[str, Any]:
+    where = path
+    findings: List[Dict[str, str]] = []
+    info: Dict[str, Any] = {"kind": "aab"}
+    try:
+        z = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as exc:
+        return _report(
+            [
+                _finding(
+                    "HIGH",
+                    "aab_unreadable",
+                    where,
+                    f"Not a readable zip: {exc}",
+                    "Rebuild the bundle",
+                )
+            ],
+            info,
+        )
+    with z:
+        names = z.namelist()
+        if "base/manifest/AndroidManifest.xml" not in names:
+            return _report(
+                [
+                    _finding(
+                        "HIGH",
+                        "aab_no_base_manifest",
+                        where,
+                        "No base/manifest/AndroidManifest.xml: this isn't an Android App Bundle",
+                        "Build an .aab (Build App Bundle), not an .apk or a zip",
+                    )
+                ],
+                info,
+            )
+        try:
+            manifest = parse_proto_manifest(z.read("base/manifest/AndroidManifest.xml"))
+        except ValueError as exc:
+            return _report(
+                [
+                    _finding(
+                        "HIGH",
+                        "aab_manifest_unreadable",
+                        where,
+                        f"The bundle's manifest can't be decoded ({exc})",
+                        "Rebuild the bundle",
+                    )
+                ],
+                info,
+            )
+        base_size = sum(
+            i.compress_size for i in z.infolist() if i.filename.startswith("base/")
+        )
+        libs = {
+            n.split("/")[2]
+            for n in names
+            if n.startswith("base/lib/") and n.count("/") >= 3
+        }
+        signed = any(
+            re.match(r"META-INF/[^/]+\.(RSA|EC|DSA)$", n, re.IGNORECASE) for n in names
+        )
+
+    attrs = manifest["attrs"]
+    package = attrs.get("package", "")
+    version_code = _int(attrs.get("android:versionCode", ""))
+    sdk = next(_iter(manifest, "uses-sdk"), {"attrs": {}})["attrs"]
+    target = _int(sdk.get("android:targetSdkVersion", ""))
+    permissions = sorted(
+        p["attrs"].get("android:name", "") for p in _iter(manifest, "uses-permission")
+    )
+    info.update(
+        {
+            "package": package,
+            "versionCode": version_code,
+            "versionName": attrs.get("android:versionName", ""),
+            "minSdk": _int(sdk.get("android:minSdkVersion", "")),
+            "targetSdk": target,
+            "permissions": permissions,
+            "abis": sorted(libs),
+            "base_module_bytes": base_size,
+            "signed": signed,
+        }
+    )
+
+    if expected_package and package != expected_package:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_wrong_package",
+                where,
+                f"The bundle's package is {package or '(none)'}, not {expected_package}",
+                "Build with the right package name; Play only accepts the app's own package",
+            )
+        )
+    if version_code is None:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_no_version_code",
+                where,
+                "The manifest has no versionCode",
+                "Rebuild the bundle",
+            )
+        )
+    else:
+        if expected_version_code is not None and version_code != expected_version_code:
+            findings.append(
+                _finding(
+                    "HIGH",
+                    "aab_version_code_differs",
+                    where,
+                    f"The bundle's versionCode is {version_code} but its stamp says {expected_version_code}",
+                    "Rebuild with the project's build script so the stamp describes the bundle",
+                )
+            )
+        codes = [int(c) for c in (play_version_codes or [])]
+        if codes and version_code <= max(codes):
+            findings.append(
+                _finding(
+                    "HIGH",
+                    "aab_version_code_not_new",
+                    where,
+                    f"versionCode {version_code} isn't above the highest on Play ({max(codes)}); Play refuses it",
+                    "Rebuild with the next versionCode",
+                )
+            )
+    if target is None:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_no_target_sdk",
+                where,
+                "The manifest has no targetSdkVersion",
+                "Set the target API and rebuild",
+            )
+        )
+    elif target < min_target_sdk:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_target_sdk_too_low",
+                where,
+                f"The built bundle targets API {target}, below Play's floor of {min_target_sdk}",
+                f"Raise the target API to {min_target_sdk} or higher and rebuild",
+            )
+        )
+
+    application = next(_iter(manifest, "application"), {"attrs": {}, "children": []})
+    if application["attrs"].get("android:debuggable") in ("true", "1"):
+        findings.append(
+            _finding(
+                "CRITICAL",
+                "aab_debuggable",
+                where,
+                "The bundle is debuggable; Play refuses it, and anyone could attach a debugger",
+                "Build a release (non-development) build",
+            )
+        )
+    if application["attrs"].get("android:usesCleartextTraffic") in ("true", "1"):
+        findings.append(
+            _finding(
+                "MEDIUM",
+                "aab_cleartext_traffic",
+                where,
+                "The app allows unencrypted HTTP traffic",
+                "Remove usesCleartextTraffic, or limit it with a network security config",
+            )
+        )
+    for kind in ("activity", "activity-alias", "service", "receiver"):
+        for comp in _iter(manifest, kind):
+            has_filter = any(c["name"] == "intent-filter" for c in comp["children"])
+            if has_filter and "android:exported" not in comp["attrs"]:
+                findings.append(
+                    _finding(
+                        "HIGH",
+                        "aab_component_exported_missing",
+                        where,
+                        f"<{kind}> {comp['attrs'].get('android:name', '(unnamed)')} in the merged manifest has an intent filter but no android:exported (it came from the game or a library); Android 12+ refuses to install the app",
+                        'Add android:exported in the custom manifest (tools:node="merge" on that component if a library declares it)',
+                    )
+                )
+
+    for perm in permissions:
+        if perm in SENSITIVE_PERMISSIONS:
+            findings.append(
+                _finding(
+                    (
+                        "MEDIUM"
+                        if perm != "com.google.android.gms.permission.AD_ID"
+                        else "INFO"
+                    ),
+                    "aab_sensitive_permission",
+                    where,
+                    f"The merged manifest requests {perm} ({SENSITIVE_PERMISSIONS[perm]}), possibly added by a library",
+                    'Declare it in Play\'s Data safety / permission declarations, or remove it with tools:node="remove"',
+                )
+            )
+
+    if libs and "arm64-v8a" not in libs:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_no_arm64",
+                where,
+                f"The bundle's native libraries cover {sorted(libs)} but not arm64-v8a; Play refuses it",
+                "Build with ARM64 enabled",
+            )
+        )
+    if not signed:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_unsigned",
+                where,
+                "The bundle has no signature in META-INF; Play refuses an unsigned upload",
+                "Sign with the upload key (the build script's keystore settings)",
+            )
+        )
+    if base_size > BASE_MODULE_LIMIT:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_base_too_large",
+                where,
+                f"The base module is {base_size // (1024 * 1024)} MB compressed, over Play's 200 MB limit",
+                "Move content to asset packs (Play Asset Delivery) or shrink it",
+            )
+        )
+    elif base_size > BASE_MODULE_LIMIT * 0.8:
+        findings.append(
+            _finding(
+                "LOW",
+                "aab_base_near_limit",
+                where,
+                f"The base module is {base_size // (1024 * 1024)} MB compressed, close to Play's 200 MB limit",
+                "Plan asset packs before the next content update",
+            )
+        )
+    return _report(findings, info)
+
+
+# ── iOS: .ipa or exported Xcode project ────────────────────────────────────
+
+
+def _ios_plist(z: zipfile.ZipFile) -> Tuple[str, Optional[dict], List[str]]:
+    names = z.namelist()
+    app_plists = [
+        n for n in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)
+    ]
+    candidates = app_plists or [
+        n for n in names if re.fullmatch(r"(?:[^/]+/)?Info\.plist", n)
+    ]
+    if not candidates:
+        return "", None, names
+    name = sorted(candidates, key=len)[0]
+    try:
+        return name, plistlib.loads(z.read(name)), names
+    except Exception:  # plistlib raises several types on bad input
+        return name, None, names
+
+
+_PLACEHOLDER = re.compile(r"\$[({]([A-Z_][A-Z0-9_]*)(?::[^)}]*)?[)}]")
+
+
+def _expand(value: str, pbxproj: str) -> str:
+    """Resolve $(VAR) / ${VAR} from the Xcode project's build settings when
+    every configuration agrees on one value; otherwise leave it as is."""
+
+    def sub(m: "re.Match[str]") -> str:
+        found = set(
+            v.strip().strip('"')
+            for v in re.findall(rf"\b{m.group(1)}\s*=\s*([^;]+);", pbxproj)
+        )
+        # Unity's export has the app, UnityFramework and a test target: the
+        # framework and test targets keep Unity's own ids or placeholders.
+        app = {v for v in found if "$" not in v and not v.startswith("com.unity3d.")}
+        if len(found) == 1:
+            return found.pop()
+        return app.pop() if len(app) == 1 else m.group(0)
+
+    return _PLACEHOLDER.sub(sub, value) if pbxproj else value
+
+
+def _unresolved(value: str) -> bool:
+    return bool(_PLACEHOLDER.search(value))
+
+
+def audit_ios_build(
+    path: str,
+    expected_bundle_id: str = "",
+    expected_version: str = "",
+    expected_build: str = "",
+) -> Dict[str, Any]:
+    where = path
+    findings: List[Dict[str, str]] = []
+    info: Dict[str, Any] = {"kind": "ios"}
+    try:
+        z = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as exc:
+        return _report(
+            [
+                _finding(
+                    "HIGH",
+                    "ios_unreadable",
+                    where,
+                    f"Not a readable zip: {exc}",
+                    "Rebuild or re-export",
+                )
+            ],
+            info,
+        )
+    with z:
+        plist_name, plist, names = _ios_plist(z)
+        pbx = ""
+        for n in names:
+            if n.endswith(".xcodeproj/project.pbxproj"):
+                pbx += z.read(n).decode("utf-8", "replace")
+        entitlements = ""
+        for n in names:
+            if n.endswith(("archived-expanded-entitlements.xcent", ".entitlements")):
+                try:
+                    entitlements += z.read(n).decode("utf-8", "replace")
+                except KeyError:
+                    pass
+    if plist is None:
+        return _report(
+            [
+                _finding(
+                    "HIGH",
+                    "ios_no_info_plist",
+                    where,
+                    "No readable app Info.plist in the archive",
+                    "Pass an .ipa or the zipped Xcode export",
+                )
+            ],
+            info,
+        )
+    is_ipa = plist_name.startswith("Payload/")
+    bundle_id = _expand(str(plist.get("CFBundleIdentifier", "")), pbx)
+    version = _expand(str(plist.get("CFBundleShortVersionString", "")), pbx)
+    build = _expand(str(plist.get("CFBundleVersion", "")), pbx)
+    info.update(
+        {
+            "archive": "ipa" if is_ipa else "xcode-export",
+            "bundle_id": bundle_id,
+            "version": version,
+            "build": build,
+            "minimum_os": plist.get("MinimumOSVersion", ""),
+        }
+    )
+    # An export's Info.plist can still hold build-setting placeholders.
+    if (
+        expected_bundle_id
+        and bundle_id != expected_bundle_id
+        and not _unresolved(bundle_id)
+    ):
+        findings.append(
+            _finding(
+                "HIGH",
+                "ios_wrong_bundle_id",
+                where,
+                f"The bundle id is {bundle_id}, not {expected_bundle_id}",
+                "Fix the bundle identifier and rebuild",
+            )
+        )
+    if expected_version and version != expected_version and not _unresolved(version):
+        findings.append(
+            _finding(
+                "HIGH",
+                "ios_wrong_version",
+                where,
+                f"The version is {version}, not {expected_version}; App Store Connect files it under another version",
+                "Set the marketing version and rebuild",
+            )
+        )
+    if expected_build and build != expected_build and not _unresolved(build):
+        findings.append(
+            _finding(
+                "MEDIUM",
+                "ios_build_number_differs",
+                where,
+                f"The build number is {build}, not {expected_build}",
+                "Check which build this is before uploading",
+            )
+        )
+    if "ITSAppUsesNonExemptEncryption" not in plist:
+        findings.append(
+            _finding(
+                "MEDIUM",
+                "ios_export_compliance_missing",
+                where,
+                "ITSAppUsesNonExemptEncryption isn't set, so every TestFlight build waits on the export-compliance question",
+                "Set it (false when the app only uses standard HTTPS)",
+            )
+        )
+    for key, value in plist.items():
+        if key.startswith("NS") and key.endswith("UsageDescription"):
+            if not str(value).strip():
+                findings.append(
+                    _finding(
+                        "HIGH",
+                        "ios_empty_usage_description",
+                        where,
+                        f"{key} is empty; App Review rejects a permission prompt with no purpose string",
+                        "Write a specific sentence saying what the app uses it for",
+                    )
+                )
+    uses_ads = (
+        any("GoogleMobileAds" in n or "UnityAds" in n for n in names)
+        or "GADApplicationIdentifier" in plist
+    )
+    if uses_ads and not plist.get("GADApplicationIdentifier"):
+        findings.append(
+            _finding(
+                "HIGH",
+                "ios_admob_app_id_missing",
+                where,
+                "The Google Mobile Ads SDK is in the build but GADApplicationIdentifier isn't set; the app crashes at launch",
+                "Set the AdMob app id in the ads plugin's settings and rebuild",
+            )
+        )
+    if uses_ads and not plist.get("SKAdNetworkItems"):
+        findings.append(
+            _finding(
+                "LOW",
+                "ios_skadnetwork_missing",
+                where,
+                "Ads are in the build but SKAdNetworkItems is empty, so ad networks can't attribute installs",
+                "Add the ad networks' SKAdNetwork ids",
+            )
+        )
+    if re.search(
+        r"<key>aps-environment</key>\s*<string>development</string>", entitlements
+    ):
+        findings.append(
+            _finding(
+                "HIGH",
+                "ios_push_development_entitlement",
+                where,
+                "The aps-environment entitlement is 'development' in a build meant for the store; push won't reach store users",
+                "Sign with the distribution profile (aps-environment production)",
+            )
+        )
+    return _report(findings, info)
+
+
+# ── Expo OTA updates ───────────────────────────────────────────────────────
+
+
+def resolve_eas_profile(eas: Dict[str, Any], profile: str) -> Dict[str, Any]:
+    """An eas.json build profile with its `extends` chain applied."""
+    builds = eas.get("build") or {}
+    seen: List[str] = []
+    chain: List[Dict[str, Any]] = []
+    name = profile
+    while name and name in builds and name not in seen:
+        seen.append(name)
+        chain.append(builds[name] or {})
+        name = (builds[name] or {}).get("extends", "")
+    resolved: Dict[str, Any] = {}
+    for layer in reversed(chain):
+        for key, value in layer.items():
+            if key == "extends":
+                continue
+            if isinstance(value, dict) and isinstance(resolved.get(key), dict):
+                merged = dict(resolved[key])
+                merged.update(value)
+                resolved[key] = merged
+            else:
+                resolved[key] = value
+    return resolved
+
+
+def audit_expo_updates(
+    app_json: str, eas_json: str = "", package_json: str = ""
+) -> Dict[str, Any]:
+    """Whether OTA updates can reach the right builds, and only those."""
+    findings: List[Dict[str, str]] = []
+    info: Dict[str, Any] = {"kind": "expo-updates"}
+    try:
+        app = json.loads(app_json)
+    except json.JSONDecodeError:
+        return _report(
+            [
+                _finding(
+                    "MEDIUM",
+                    "expo_app_json_unreadable",
+                    "app.json",
+                    "app.json isn't valid JSON",
+                    "Fix it",
+                )
+            ],
+            info,
+        )
+    expo = app.get("expo", app) if isinstance(app, dict) else {}
+    deps: Dict[str, Any] = {}
+    if package_json:
+        try:
+            pkg = json.loads(package_json)
+            deps = {
+                **(pkg.get("dependencies") or {}),
+                **(pkg.get("devDependencies") or {}),
+            }
+        except json.JSONDecodeError:
+            pass
+    uses_updates = "expo-updates" in deps or bool(expo.get("updates"))
+    info["uses_updates"] = uses_updates
+    if not uses_updates:
+        return _report(findings, info)
+
+    runtime = expo.get("runtimeVersion")
+    for platform in ("ios", "android"):
+        runtime = (expo.get(platform) or {}).get("runtimeVersion", runtime)
+    if runtime is None:
+        findings.append(
+            _finding(
+                "HIGH",
+                "expo_runtime_version_missing",
+                "app.json",
+                "expo-updates is used but runtimeVersion isn't set; an update can't be matched to the native builds it is compatible with",
+                'Set runtimeVersion, preferably {"policy": "fingerprint"} or {"policy": "appVersion"}',
+            )
+        )
+    elif isinstance(runtime, str):
+        findings.append(
+            _finding(
+                "MEDIUM",
+                "expo_runtime_version_fixed",
+                "app.json",
+                f"runtimeVersion is the fixed string {runtime!r}: after a native change, updates still reach older builds and can crash them",
+                'Use {"policy": "fingerprint"} (or bump the string with every native change)',
+            )
+        )
+    updates = expo.get("updates") or {}
+    if not updates.get("url"):
+        findings.append(
+            _finding(
+                "MEDIUM",
+                "expo_updates_url_missing",
+                "app.json",
+                "updates.url isn't set, so builds don't know where to fetch updates",
+                "Run `eas update:configure`",
+            )
+        )
+
+    if eas_json:
+        try:
+            eas = json.loads(eas_json)
+        except json.JSONDecodeError:
+            eas = {}
+        channels: Dict[str, str] = {}
+        for name in eas.get("build") or {}:
+            profile = resolve_eas_profile(eas, name)
+            channel = profile.get("channel", "")
+            channels[name] = channel
+            if (
+                not channel
+                and profile.get("distribution", "store") != "internal"
+                and not profile.get("developmentClient")
+            ):
+                findings.append(
+                    _finding(
+                        "MEDIUM",
+                        "expo_profile_without_channel",
+                        "eas.json",
+                        f"Build profile '{name}' has no update channel (after applying `extends`), so its builds get no OTA updates",
+                        f'Give it a channel (for example "channel": "{name}")',
+                    )
+                )
+        info["channels"] = channels
+        by_channel: Dict[str, List[str]] = {}
+        for name, channel in channels.items():
+            if channel:
+                by_channel.setdefault(channel, []).append(name)
+        for channel, profiles in by_channel.items():
+            if "production" in profiles and len(profiles) > 1:
+                findings.append(
+                    _finding(
+                        "HIGH",
+                        "expo_channel_shared_with_production",
+                        "eas.json",
+                        f"Profiles {sorted(profiles)} share the channel '{channel}' with production: a test update would reach store users",
+                        "Give production its own channel",
+                    )
+                )
+    return _report(findings, info)
+
+
+def _report(findings: List[Dict[str, str]], info: Dict[str, Any]) -> Dict[str, Any]:
+    findings.sort(key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
+    counts = {s: 0 for s in SEVERITY_ORDER}
+    for f in findings:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    return {
+        **info,
+        "findings": findings,
+        "by_severity": counts,
+        "total_issues": len(findings),
+        "ready": not any(
+            SEVERITY_ORDER[f["severity"]] <= SEVERITY_ORDER["HIGH"] for f in findings
+        ),
+    }
+
+
+def audit_artifact(path: str, **expected: Any) -> Dict[str, Any]:
+    """Dispatch on what the file is: an App Bundle, or an iOS build."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+    except (OSError, zipfile.BadZipFile):
+        names = set()
+    if "base/manifest/AndroidManifest.xml" in names or path.endswith(".aab"):
+        keys = (
+            "expected_package",
+            "expected_version_code",
+            "play_version_codes",
+            "min_target_sdk",
+        )
+        return audit_aab(path, **{k: v for k, v in expected.items() if k in keys})
+    keys = ("expected_bundle_id", "expected_version", "expected_build")
+    return audit_ios_build(path, **{k: v for k, v in expected.items() if k in keys})

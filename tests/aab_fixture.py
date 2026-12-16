@@ -1,0 +1,76 @@
+"""Build small but real Android App Bundles for tests: an aapt2 protobuf
+manifest (XmlNode/XmlElement/XmlAttribute), native libs and a signature."""
+
+import zipfile
+
+ANDROID = "http://schemas.android.com/apk/res/android"
+
+
+def _varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _field(num, payload):
+    return _varint((num << 3) | 2) + _varint(len(payload)) + payload
+
+
+def _attr(name, value):
+    ns = b""
+    if name.startswith("android:"):
+        name, ns = name[len("android:") :], _field(1, ANDROID.encode())
+    return ns + _field(2, name.encode()) + _field(3, str(value).encode())
+
+
+def element(name, attrs=None, children=()):
+    body = _field(3, name.encode())
+    for k, v in (attrs or {}).items():
+        body += _field(4, _attr(k, v))
+    for child in children:
+        body += _field(5, _field(1, child))
+    return body
+
+
+def manifest(
+    package="com.example.game",
+    version_code=12,
+    target=36,
+    permissions=(),
+    application_attrs=None,
+    components=(),
+):
+    kids = [
+        element(
+            "uses-sdk",
+            {"android:minSdkVersion": 24, "android:targetSdkVersion": target},
+        )
+    ]
+    kids += [element("uses-permission", {"android:name": p}) for p in permissions]
+    kids.append(element("application", application_attrs or {}, components))
+    root = element(
+        "manifest",
+        {
+            "package": package,
+            "android:versionCode": version_code,
+            "android:versionName": "1.0",
+        },
+        kids,
+    )
+    return _field(1, root)
+
+
+def write_aab(
+    path, manifest_bytes=None, abis=("arm64-v8a",), signed=True, payload=b"dex"
+):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("base/manifest/AndroidManifest.xml", manifest_bytes or manifest())
+        z.writestr("base/dex/classes.dex", payload)
+        for abi in abis:
+            z.writestr(f"base/lib/{abi}/libmain.so", b"so")
+        if signed:
+            z.writestr("META-INF/UPLOAD.RSA", b"sig")
