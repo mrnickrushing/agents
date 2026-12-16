@@ -714,7 +714,9 @@ def test_bundle_config_must_parse(tmp_path):
     assert bundle_config_problem(f(1, f(2, b"1.18.3"))) == ""
     assert bundle_config_problem(b"\xff\xff\xff") != ""
     assert bundle_config_problem(f(3, b"x")) != ""
-    assert bundle_config_problem(f(1, f(2, b"latest"))) != ""
+    for bad in (b"latest", b"1.18", b"1.18.3/", b"1.18.3garbage"):
+        assert bundle_config_problem(f(1, f(2, bad))) != "", bad
+    assert bundle_config_problem(f(1, f(2, b"1.18.3-alpha01"))) == ""
 
     write_aab(tmp_path / "ok.aab")
     with (

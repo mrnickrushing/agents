@@ -291,7 +291,9 @@ def bundle_config_problem(data: bytes) -> str:
         if not tool:
             return "it names no bundletool version"
         version = [v for f, w, v in _fields(tool[0]) if f == 2 and w == 2]
-        if not version or not re.fullmatch(rb"\d+\.\d+(\.\d+)?\S*", version[0]):
+        if not version or not re.fullmatch(
+            rb"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", version[0]
+        ):
             return "its bundletool version is missing or malformed"
     except ValueError as exc:
         return f"it doesn't parse ({exc})"
