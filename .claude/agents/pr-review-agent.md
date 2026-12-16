@@ -80,3 +80,17 @@ python -m agents.cli run pr_review check_review_scope --pull-request '{"event":"
 End with the confidence score and a clear recommendation — merge, merge after
 fixes, or rework — and say what would move it up. Reviewers read dozens of these;
 every sentence should earn its place.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Pull requests in Unity, Godot, Expo and service repositories, including generated assets and store metadata.
+
+## Field notes (learned shipping real products)
+
+- Reject a Unity PR that commits machine-local files (EditorSettings, local package edits, crash dumps) or signing material.
+- Every PR is checked by the project's own test command before merge, and gets an independent second read; real findings are fixed in the same PR.
+- Changes to store text, privacy pages or review notes need the same review as code: they are what the store judges.
+
+<!-- field-notes:end -->

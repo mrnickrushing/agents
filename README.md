@@ -2,9 +2,36 @@
 
 **AI agents for solo full-stack operators with OpenAI & Anthropic (Claude) support.**
 
-Twenty-seven specialized agents (127 tools total) that understand React/Node/Express, FastAPI, React Native/Expo, Stripe, Railway, Roblox/Luau, infrastructure, compliance, supply-chain risk, and security hardening. Dual-provider support, Claude-powered UI generation, and a no-API-key CLI expose the deterministic checks directly.
+Twenty-seven specialized agents (128 tools total) that understand React/Node/Express, FastAPI, React Native/Expo, Unity and Godot games, Google Play and App Store Connect, Stripe, Railway, Roblox/Luau, infrastructure, compliance, supply-chain risk, and security hardening. Dual-provider support, Claude-powered UI generation, and a no-API-key CLI expose the deterministic checks directly.
 
 Built for the workflow at [Rushing Technologies](https://rushingtechnologies.com) — one person, every layer, real software that ships.
+
+## 🆕 Version 2.17.0 — Android release audits and field notes
+
+**`agents android-audit`** checks a Unity game's Android release before a Play
+upload — offline, no key, exit code for scripts:
+
+```bash
+agents android-audit ~/mygame                                   # settings, manifest, Play Games ids
+agents android-audit ~/mygame-android --check-bundle \
+    --play-version-codes "$(play-publish codes com.example.game)" \
+    --expected-commit "$(git -C ~/mygame rev-parse HEAD)"     # the built bundle too
+```
+
+It flags Mono or missing ARM64, a target API below Play's floor (or left on
+"automatic"), predictive back left on, signing passwords in ProjectSettings,
+manifest merge and exported-activity errors, AD_ID left in, a Play Games
+project or id that doesn't match the configuration, and a bundle whose
+versionCode Play already has or whose commit isn't the release. Values a build
+script sets at build time count as set. MobileDeployAgent exposes it as the
+`audit_android_release` tool.
+
+**Field notes** (`agents/field_notes.py`): every agent's brief is widened with
+the areas it now covers (Unity and Godot games, Cloudflare Workers and D1,
+Play Console and App Store Connect, both sign-ins on both platforms) and the
+lessons behind them. BaseAgent appends them to each system prompt;
+`scripts/sync_field_notes.py` writes the same text into each Claude Code
+mirror, and a test fails when a mirror falls behind.
 
 ## 🆕 Version 2.16.0 — hosted service (`agents serve`)
 

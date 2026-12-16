@@ -25,3 +25,16 @@ OPERATING INSTRUCTIONS:
 - Use Glob/Read to check you're not clobbering existing files before writing.
 - Prefer boring, maintainable choices over clever abstractions — this scaffolding needs to be understandable by a small team in six months.
 - After scaffolding, summarize the tree you created and the concrete next steps (env vars to fill in, commands to run) rather than re-printing every file.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- New apps and games that will sit beside sibling products on one store account.
+
+## Field notes (learned shipping real products)
+
+- Never copy code, class names, art, fonts, sounds or store text from a sibling product into a new one: the store treats shared material across one account's apps as spam (4.3). Write new structure and names for each product.
+- Plan both sign-ins (Apple and Google) on both platforms, account deletion, a privacy page and store-ready icons from the first commit; retrofitting them is where releases slip.
+
+<!-- field-notes:end -->

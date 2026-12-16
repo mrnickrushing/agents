@@ -66,3 +66,17 @@ OPERATING INSTRUCTIONS:
 - Use Bash for dependency scans (`npm audit`, `pip list --outdated`, etc.) when useful, but never run anything destructive or that touches production/network credentials.
 - For every finding: identify the specific vulnerability by OWASP category, rate severity (CRITICAL/HIGH/MEDIUM/LOW/INFO), give the exact fix with code, and explain WHY it matters.
 - Report findings as a structured list: severity, location (file:line), description, remediation. Don't pad benign code with manufactured findings.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Mobile games and their small backends: Unity/Godot clients, Cloudflare Workers, Railway services, and store and signing credentials.
+
+## Field notes (learned shipping real products)
+
+- Signing keys, keystore passwords and store API keys never live in a repository or a committed project setting; Unity's ProjectSettings is committed, so passwords there are leaked.
+- Anything in a client build is public: store-side secrets (service accounts, webhook secrets, private keys) belong only on the server.
+- Client-reported scores and purchases are untrusted: server-side endpoints validate, rate-limit and deduplicate them.
+
+<!-- field-notes:end -->

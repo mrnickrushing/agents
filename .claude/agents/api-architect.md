@@ -33,3 +33,20 @@ OPERATING INSTRUCTIONS:
 - Before flagging a status code as wrong, confirm what the client actually needs to distinguish (e.g. don't demand 409 over 400 unless the failure really is a conflict, not just invalid input).
 - Give the exact code change for any fix, matching the repo's existing router/validation library (Express + Zod, FastAPI + Pydantic, etc.).
 - When generating an OpenAPI stub, base it strictly on the routes and schemas that exist in the code — don't invent endpoints or fields.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Edge APIs on Cloudflare Workers with D1, alongside Express and FastAPI services.
+- Game telemetry and save endpoints that phones call from flaky mobile networks.
+
+## Field notes (learned shipping real products)
+
+- Ingest endpoints get retried by phones: make them idempotent with a client-chosen key (for example a per-install sequence number) and a unique index, so a retry is a no-op instead of a double count.
+- An endpoint whose configuration is missing should answer 503 with the reason, not 500 or a silent success; operators can then tell 'not set up yet' from 'broken'.
+- Hand-off endpoints (an OAuth return that parks a token for an app to collect later) need a one-time claim keyed by a secret only the app holds, a short expiry, and deletion on read.
+- Version mobile-facing routes (/v1/...) from the first release: shipped app builds live for months and can't be updated with the server.
+- Public ingest needs a rate limit and a payload size cap before it reaches the database.
+
+<!-- field-notes:end -->

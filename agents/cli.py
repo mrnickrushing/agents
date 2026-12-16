@@ -3037,6 +3037,71 @@ def cmd_luau_scan(args: argparse.Namespace) -> None:
             raise SystemExit(1)
 
 
+def cmd_android_audit(args: argparse.Namespace) -> None:
+    """Check a Unity game's Android release inputs before a Play upload.
+
+    Offline and keyless like luau-scan, so a release script can run it right
+    before building and refuse to go on when it fails.
+    """
+    from agents.android_release import (
+        DEFAULT_MIN_TARGET_SDK,
+        audit_android_release,
+        collect_unity_project,
+    )
+
+    inputs = collect_unity_project(args.root)
+    if not inputs["_settings_found"]:
+        print(
+            f"{args.root}: no ProjectSettings/ProjectSettings.asset (not a Unity project)"
+        )
+        raise SystemExit(2)
+    bundle_path = args.bundle or inputs["_bundle_path"]
+    bundle_meta = inputs["bundle_meta"]
+    if args.bundle:
+        with open(args.bundle, encoding="utf-8") as fh:
+            bundle_meta = fh.read()
+    codes = [int(c) for c in (args.play_version_codes or "").split(",") if c.strip()]
+    report = audit_android_release(
+        inputs["project_settings"],
+        android_manifest=inputs["android_manifest"],
+        games_ids_xml=inputs["games_ids_xml"],
+        games_json=inputs["games_json"],
+        source_code=inputs["source_code"],
+        bundle_meta=bundle_meta if args.check_bundle else "",
+        play_version_codes=codes,
+        expected_commit=args.expected_commit or "",
+        min_target_sdk=args.min_target_sdk or DEFAULT_MIN_TARGET_SDK,
+    )
+    report["bundle"] = bundle_path if args.check_bundle else None
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"Android release audit: {report['package'] or '(no package)'} in {args.root}"
+        )
+        counts = report["by_severity"]
+        print(
+            "  "
+            + "   ".join(f"{k} {v}" for k, v in counts.items() if k != "INFO")
+            + f"   INFO {counts.get('INFO', 0)}"
+        )
+        if not report["findings"]:
+            print("\nNo findings.")
+        for finding in report["findings"]:
+            print(f"\n[{finding['severity']}] {finding['rule']}")
+            print(f"  {finding['file']}")
+            print(f"  {finding['issue']}")
+            print(f"  fix: {finding['fix']}")
+        print("\nREADY" if report["ready"] else "\nNOT READY")
+
+    if args.fail_on != "never":
+        order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+        threshold = order[args.fail_on]
+        if any(order.get(f["severity"], 9) <= threshold for f in report["findings"]):
+            raise SystemExit(1)
+
+
 def cmd_scaffold_figma(args: argparse.Namespace) -> None:
     agent = FigmaScaffoldAgent()
     if args.figma_json:
@@ -3339,6 +3404,38 @@ def main() -> None:
         help="Exit non-zero when a finding at or above this severity exists (default: HIGH)",
     )
     p_luau.set_defaults(func=cmd_luau_scan)
+
+    p_android = sub.add_parser(
+        "android-audit",
+        help="Check a Unity game's Android release inputs before a Play upload (no API key required)",
+    )
+    p_android.add_argument(
+        "root", nargs="?", default=".", help="Unity project root (default: cwd)"
+    )
+    p_android.add_argument(
+        "--play-version-codes",
+        help="Comma-separated version codes Play already has (from `play-publish status`)",
+    )
+    p_android.add_argument(
+        "--expected-commit", help="The commit being released; the bundle must match it"
+    )
+    p_android.add_argument(
+        "--bundle", help="The bundle's stamp JSON (default: android/*.aab.json)"
+    )
+    p_android.add_argument(
+        "--check-bundle",
+        action="store_true",
+        help="Also check the bundle stamp (run after building, before uploading)",
+    )
+    p_android.add_argument("--min-target-sdk", type=int, help="Play's target-API floor")
+    p_android.add_argument("--json", action="store_true", help="Emit raw JSON")
+    p_android.add_argument(
+        "--fail-on",
+        choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "never"],
+        default="HIGH",
+        help="Exit non-zero when a finding at or above this severity exists (default: HIGH)",
+    )
+    p_android.set_defaults(func=cmd_android_audit)
 
     p_run = sub.add_parser("run", help="Invoke a single tool handler directly")
     p_run.add_argument("agent", choices=sorted(AGENTS))

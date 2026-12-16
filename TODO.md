@@ -1,5 +1,13 @@
 # Agent Development Status
 
+## ✅ COMPLETED (v2.17.0)
+
+- [x] `agents android-audit` + MobileDeployAgent `audit_android_release`: Unity Android release readiness
+      (IL2CPP/ARM64, target API, predictive back, committed signing passwords, manifest merge/exported/AD_ID,
+      Play Games project and ids, bundle versionCode and commit), build-script overrides honoured
+- [x] Field notes for every agent (`agents/field_notes.py`): wider scope + production lessons, appended to the
+      system prompts and synced into the `.claude/agents` mirrors (`scripts/sync_field_notes.py`, tested)
+
 ## ✅ COMPLETED (v2.16.0)
 
 - [x] Hosted service: `agents serve` runs the dashboard, the HMAC-verified GitHub webhook receiver, `/health`

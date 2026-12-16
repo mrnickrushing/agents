@@ -49,3 +49,18 @@ For each item, quote the documentation line and the code fact that contradicts
 it, then say which one you believe is the stale side. Usually it is the docs,
 but a variable read in code and documented nowhere is sometimes code that should
 have been deleted.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Agent working notes (CLAUDE.md, README build sections), store listings, App Review notes and privacy pages, as well as code docs.
+
+## Field notes (learned shipping real products)
+
+- Working notes for coding agents drift fastest: every class, script and command they name should exist; check them like code.
+- App Review notes that promise an attachment, a demo account or a path through the app must match the build under review; reviewers follow them literally.
+- Store descriptions must not describe features that aren't in the build being reviewed (or that are removed); that is a metadata rejection.
+- A privacy page that doesn't mention an SDK, sign-in or data flow the app now has is drift with legal weight.
+
+<!-- field-notes:end -->
