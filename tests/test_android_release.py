@@ -566,3 +566,45 @@ def test_third_review_round():
         assert "bundle_version_code_missing" in _rules(
             audit_android_release(GOOD_SETTINGS, bundle_meta=stamp)
         ), bad
+
+
+def test_fourth_review_round():
+    entry = (
+        "class Build {\n  static void Release() {\n"
+        "    PlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)33;\n"
+        "    PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;\n  }\n}\n"
+    )
+    hidden = audit_android_release(GOOD_SETTINGS, source_code=entry)
+    assert "android_target_sdk_too_low" not in _rules(hidden)  # looks unused alone
+    run = audit_android_release(
+        GOOD_SETTINGS, source_code=entry + "-executeMethod Build.Release"
+    )
+    assert {"android_target_sdk_too_low", "android_no_arm64"} <= _rules(run)
+
+    template = GOOD_SETTINGS.replace(
+        "Android: com.example.game", "Android: com.DefaultCompany.thing"
+    )
+    unreadable = "class B { public static void Go() { PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, PackageFromEnv()); } }\n-executeMethod B.Go"
+    assert "android_package_template" in _rules(
+        audit_android_release(template, source_code=unreadable)
+    )
+    uncalled = 'class B { private static void Old() { PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.example.real"); } }'
+    assert "android_package_template" in _rules(
+        audit_android_release(template, source_code=uncalled)
+    )
+    live = uncalled + "\n-executeMethod B.Old"
+    report = audit_android_release(template, source_code=live)
+    assert "android_package_template" not in _rules(report)
+    assert report["package"] == "com.example.real"
+
+
+def test_collect_reads_execute_method_entry_points(tmp_path):
+    root = _project(tmp_path)
+    (root / "Tools").mkdir()
+    (root / "Tools" / "android-build.sh").write_text(
+        "unity -batchmode -executeMethod Shipyard.BuildPlayBundle\n"
+    )
+    assert (
+        "-executeMethod Shipyard.BuildPlayBundle"
+        in collect_unity_project(str(root))["source_code"]
+    )

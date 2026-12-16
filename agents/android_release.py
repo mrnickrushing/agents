@@ -164,23 +164,27 @@ def _arch_includes_arm64(expr: str) -> Optional[bool]:
 
 def _built_package(code: str) -> Optional[str]:
     """The Android package a build script sets, when it can be read: a string
-    literal in the setter, or a string constant the setter names."""
-    m = re.search(
+    literal in the setter, or a string constant the setter names, and only if
+    the setter sits in a method that runs (called, or a build entry point)."""
+    for m in re.finditer(
         r"\bSetApplicationIdentifier\s*\(\s*(?:BuildTargetGroup\.Android|NamedBuildTarget\.Android|\w*android\w*)\s*,\s*(?:\"([^\"]+)\"|([A-Za-z_]\w*))\s*\)",
         code,
         re.IGNORECASE,
-    )
-    if not m:
-        return None
-    if m.group(1):
-        return m.group(1)
-    c = re.findall(rf'\bstring\s+{re.escape(m.group(2))}\s*=\s*"([^"]+)"', code)
-    return c[0] if len(set(c)) == 1 else None
+    ):
+        if not _called(code, m.start()):
+            continue
+        if m.group(1):
+            return m.group(1)
+        c = re.findall(rf'\bstring\s+{re.escape(m.group(2))}\s*=\s*"([^"]+)"', code)
+        if len(set(c)) == 1:
+            return c[0]
+    return None
 
 
 def _called(code: str, index: int) -> bool:
     """Whether the method enclosing `index` is called (or is a Unity build
-    entry point). Unknown methods count as called, so this only removes
+    entry point). Build scripts passed in with the sources (shell, CI YAML)
+    name `-executeMethod Class.Method` entry points, which count as calls. Unknown methods count as called, so this only removes
     assignments in methods that are plainly dead."""
     head = code[:index]
     sigs = list(
@@ -208,8 +212,8 @@ def _check_project_settings(
     where = "ProjectSettings/ProjectSettings.asset"
     out: List[Dict[str, str]] = []
     code = _strip_comments(source_code)
-    package_set_at_build = bool(_SETS_PACKAGE.search(code))
     built_package = _built_package(code)
+    package_set_at_build = built_package is not None
     if built_package and _TEMPLATE_PACKAGE.search(built_package):
         out.append(
             _finding(
@@ -651,8 +655,8 @@ def _check_bundle(
 
 def package_from_build_allowed(source_code: str) -> bool:
     """A package name from the build script is shown only when the script
-    sets the Android identifier."""
-    return bool(_SETS_PACKAGE.search(_strip_comments(source_code or "")))
+    readably sets the Android identifier in a method that runs."""
+    return _built_package(_strip_comments(source_code or "")) is not None
 
 
 def audit_android_release(
@@ -808,6 +812,21 @@ def collect_unity_project(root: str) -> Dict[str, Any]:
             for name in files:
                 if name.endswith((".java", ".kt")):
                     sources.append(_read(os.path.join(dirpath, name)))
+
+    # Release scripts name the build entry points (`-executeMethod X.Y`).
+    for folder in ("Tools", "tools", "scripts", ".eas", ".github"):
+        base = os.path.join(root, folder)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, _, files in os.walk(base):
+            for name in files:
+                if name.endswith((".sh", ".yml", ".yaml", ".py", ".ps1")):
+                    text = _read(os.path.join(dirpath, name))
+                    sources += re.findall(r"-executeMethod\s+[\w.]+", text)
+    for name in ("codemagic.yaml", "codemagic.yml"):
+        sources += re.findall(
+            r"-executeMethod\s+[\w.]+", _read(os.path.join(root, name))
+        )
 
     stamp = ""
     android_dir = os.path.join(root, "android")

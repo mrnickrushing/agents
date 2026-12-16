@@ -169,7 +169,7 @@ When reviewing configs, always call out the exact key/line that's wrong and the 
                         },
                         "source_code": {
                             "type": "string",
-                            "description": "The game's C#/Java sources, concatenated (to find the Play Games ids it posts to)",
+                            "description": "The game's C#/Java sources concatenated, plus any release script lines naming `-executeMethod` entry points (to read build-script overrides and the Play Games ids the code posts to)",
                         },
                         "bundle_meta": {
                             "type": "string",
