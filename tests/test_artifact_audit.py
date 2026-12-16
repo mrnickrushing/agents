@@ -578,3 +578,54 @@ def test_wrapped_sf_lines_and_sections_only(tmp_path):
             z.writestr("META-INF/UP.SF", sf)
             z.writestr("META-INF/UP.RSA", sign(sf))
         assert audit_aab(str(path))["signed"], label
+
+
+def test_sections_only_must_cover_every_entry(tmp_path):
+    import base64
+    import hashlib
+
+    from tests.aab_fixture import sign
+
+    files = {
+        "base/manifest/AndroidManifest.xml": manifest(),
+        "base/lib/arm64-v8a/libmain.so": b"so",
+    }
+    mf = b"Manifest-Version: 1.0\r\n\r\n"
+    for name, data in files.items():
+        mf += (
+            b"Name: "
+            + name.encode()
+            + b"\r\nSHA-256-Digest: "
+            + base64.b64encode(hashlib.sha256(data).digest())
+            + b"\r\n\r\n"
+        )
+    first = (
+        mf.split(b"\r\n\r\n")[1] + b"\r\n\r\n"
+    )  # only the manifest's section is signed
+    sf = (
+        b"Signature-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: "
+        + base64.b64encode(hashlib.sha256(first).digest())
+        + b"\r\n\r\n"
+    )
+    path = tmp_path / "partial.aab"
+    with zipfile.ZipFile(path, "w") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+        z.writestr("META-INF/MANIFEST.MF", mf)
+        z.writestr("META-INF/UP.SF", sf)
+        z.writestr("META-INF/UP.RSA", sign(sf))
+    report = audit_aab(str(path))
+    assert not report["signed"]
+
+
+def test_no_temp_dir_does_not_crash(tmp_path, monkeypatch):
+    import tempfile
+
+    write_aab(tmp_path / "ok.aab")
+
+    def boom(*a, **k):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", boom)
+    report = audit_aab(str(tmp_path / "ok.aab"))
+    assert report["signed"] and "aab_signature_block_unchecked" in _rules(report)

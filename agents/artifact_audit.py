@@ -231,7 +231,7 @@ def _raw_sections(mf_bytes: bytes) -> List[bytes]:
 def _block_signs(block: bytes, sf: bytes) -> Optional[bool]:
     """Whether a PKCS#7/CMS block is a valid signature over the .SF, checked
     with openssl (certificate chain not checked: Play checks the upload key).
-    None when openssl isn't available."""
+    None when it can't be checked (no openssl, no writable temp directory)."""
     import shutil
     import subprocess
     import tempfile
@@ -239,13 +239,13 @@ def _block_signs(block: bytes, sf: bytes) -> Optional[bool]:
     openssl = shutil.which("openssl")
     if not openssl:
         return None
-    with tempfile.TemporaryDirectory() as tmp:
-        bp, sp = os.path.join(tmp, "b"), os.path.join(tmp, "s")
-        with open(bp, "wb") as fh:
-            fh.write(block)
-        with open(sp, "wb") as fh:
-            fh.write(sf)
-        try:
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            bp, sp = os.path.join(tmp, "b"), os.path.join(tmp, "s")
+            with open(bp, "wb") as fh:
+                fh.write(block)
+            with open(sp, "wb") as fh:
+                fh.write(sf)
             done = subprocess.run(
                 [
                     openssl,
@@ -265,8 +265,8 @@ def _block_signs(block: bytes, sf: bytes) -> Optional[bool]:
                 capture_output=True,
                 timeout=60,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     return done.returncode == 0
 
 
@@ -293,6 +293,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
 
     problem = "no signer whose .SF matches MANIFEST.MF"
     signer_ok, block_checked = False, False
+    covered: Optional[set] = None  # None: the whole manifest is signed
     for name in names:
         m = re.match(r"META-INF/([^/]+)\.(RSA|EC|DSA)$", name, re.IGNORECASE)
         if not m or info[name].file_size == 0:
@@ -316,6 +317,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
             )
             if a.upper() in _HASHES
         ]
+        section_names: set = set()
         if whole:
             matches = any(_b64digest(a, [mf_bytes]) == v for a, v in whole)
         else:
@@ -327,6 +329,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
                 if not nm or not dg or dg.group(1).upper() not in _HASHES:
                     continue
                 seen += 1
+                section_names.add(nm.group(1))
                 raw = mf_sections.get(nm.group(1))
                 if raw is None or _b64digest(dg.group(1), [raw]) != dg.group(2):
                     matches = False
@@ -338,6 +341,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
             problem = f"{name} doesn't sign {sf}"
             continue
         signer_ok, block_checked = True, signs is True
+        covered = None if whole else section_names
         break
     if not signer_ok:
         return False, problem, False
@@ -355,7 +359,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
     for name, item in info.items():
         if name.endswith("/") or name.upper().startswith("META-INF/"):
             continue
-        if name not in listed:
+        if name not in listed or (covered is not None and name not in covered):
             return False, f"{name} isn't covered by the signature", block_checked
         algo, value = listed[name]
         try:
