@@ -20,17 +20,38 @@ def _field(num, payload):
     return _varint((num << 3) | 2) + _varint(len(payload)) + payload
 
 
-def _attr(name, value):
+def _vint(num, n):
+    return _varint(num << 3) + _varint(n)
+
+
+def compiled(value):
+    """A compiled Item: Primitive boolean (bool) or int decimal (int)."""
+    if isinstance(value, bool):
+        prim = _vint(8, int(value))
+    else:
+        prim = _vint(6, value)
+    return _field(7, prim)
+
+
+def _attr(name, value, compiled_value=None, ns_uri=None):
     ns = b""
     if name.startswith("android:"):
         name, ns = name[len("android:") :], _field(1, ANDROID.encode())
-    return ns + _field(2, name.encode()) + _field(3, str(value).encode())
+    elif ns_uri:
+        ns = _field(1, ns_uri.encode())
+    body = ns + _field(2, name.encode()) + _field(3, str(value).encode())
+    if compiled_value is not None:
+        body += _field(6, compiled(compiled_value))
+    return body
 
 
-def element(name, attrs=None, children=()):
+def element(name, attrs=None, children=(), raw_attrs=()):
+    """attrs: {name: value}; raw_attrs: pre-encoded attribute payloads."""
     body = _field(3, name.encode())
     for k, v in (attrs or {}).items():
         body += _field(4, _attr(k, v))
+    for payload in raw_attrs:
+        body += _field(4, payload)
     for child in children:
         body += _field(5, _field(1, child))
     return body
@@ -73,4 +94,9 @@ def write_aab(
         for abi in abis:
             z.writestr(f"base/lib/{abi}/libmain.so", b"so")
         if signed:
+            z.writestr(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: x\r\n",
+            )
+            z.writestr("META-INF/UPLOAD.SF", b"Signature-Version: 1.0\r\n")
             z.writestr("META-INF/UPLOAD.RSA", b"sig")

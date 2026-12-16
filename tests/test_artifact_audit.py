@@ -79,7 +79,7 @@ def test_bundle_failures(tmp_path):
         "aab_cleartext_traffic",
         "aab_component_exported_missing",
         "aab_sensitive_permission",
-        "aab_no_arm64",
+        "aab_missing_64bit",
         "aab_unsigned",
     } <= rules
 
@@ -239,3 +239,139 @@ def test_artifact_cli(tmp_path):
     )
     assert stale.returncode == 1 and json.loads(stale.stdout)["ready"] is False
     assert _cli("artifact-audit", str(tmp_path / "missing.aab")).returncode == 2
+
+
+# ── Review round 1 (PR #77) ────────────────────────────────────────────────
+
+from tests.aab_fixture import _attr, _field  # noqa: E402
+
+
+def _root(attrs_raw, children=()):
+    return _field(1, element("manifest", None, children, raw_attrs=attrs_raw))
+
+
+def test_compiled_values_win_and_namespaces_stay_apart(tmp_path):
+    tools = "http://schemas.android.com/tools"
+    app = element(
+        "application",
+        None,
+        raw_attrs=[_attr("android:debuggable", "TRUE", compiled_value=True)],
+    )
+    sdk = element("uses-sdk", {"android:targetSdkVersion": 36})
+    m = _root(
+        [
+            _attr("package", "com.example.game"),
+            _attr("package", "com.wrong", ns_uri=tools),
+            _attr("android:versionCode", "007", compiled_value=7),
+        ],
+        [sdk, app],
+    )
+    write_aab(tmp_path / "g.aab", manifest_bytes=m)
+    report = audit_aab(
+        str(tmp_path / "g.aab"),
+        expected_package="com.example.game",
+        expected_version_code=7,
+    )
+    assert report["package"] == "com.example.game"
+    assert report["versionCode"] == 7
+    assert "aab_debuggable" in _rules(report)
+    assert "aab_wrong_package" not in _rules(report)
+
+
+def test_signature_must_be_complete(tmp_path):
+    path = tmp_path / "g.aab"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("base/manifest/AndroidManifest.xml", manifest())
+        z.writestr("META-INF/FAKE.RSA", b"")
+    assert "aab_unsigned" in _rules(audit_aab(str(path)))
+
+
+def test_malformed_inputs_do_not_crash(tmp_path):
+    bad_root = tmp_path / "root.aab"
+    with zipfile.ZipFile(bad_root, "w") as z:
+        z.writestr("base/manifest/AndroidManifest.xml", b"\x08\x01")  # field 1, varint
+    assert "aab_manifest_unreadable" in _rules(audit_aab(str(bad_root)))
+
+    crc = tmp_path / "crc.aab"
+    write_aab(crc)
+    data = bytearray(crc.read_bytes())
+    i = data.find(b"base/manifest/AndroidManifest.xml") + len(
+        "base/manifest/AndroidManifest.xml"
+    )
+    data[i + 2] ^= 0xFF  # corrupt the stored manifest bytes
+    crc.write_bytes(bytes(data))
+    audit_aab(str(crc))  # must not raise
+
+    arr = tmp_path / "arr.ipa"
+    with zipfile.ZipFile(arr, "w") as z:
+        z.writestr("Payload/G.app/Info.plist", plistlib.dumps(["not", "a", "dict"]))
+    assert "ios_no_info_plist" in _rules(audit_artifact(str(arr)))
+    assert audit_expo_updates(json.dumps({"expo": None}))["findings"] == []
+
+
+def test_64bit_counterparts(tmp_path):
+    write_aab(tmp_path / "x64.aab", abis=("x86_64",))
+    assert audit_aab(str(tmp_path / "x64.aab"))["findings"] == []
+    write_aab(tmp_path / "mixed.aab", abis=("arm64-v8a", "x86"))
+    assert "aab_missing_64bit" in _rules(audit_aab(str(tmp_path / "mixed.aab")))
+
+
+def test_ios_identity_and_ads(tmp_path):
+    _ipa(tmp_path / "empty.ipa", {})
+    rules = _rules(audit_artifact(str(tmp_path / "empty.ipa")))
+    assert "ios_missing_identity" in rules
+
+    with zipfile.ZipFile(tmp_path / "ph.zip", "w") as z:
+        z.writestr(
+            "ios/Info.plist",
+            plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "$(PRODUCT_BUNDLE_IDENTIFIER)",
+                    "CFBundleShortVersionString": "1",
+                    "CFBundleVersion": "1",
+                    "ITSAppUsesNonExemptEncryption": False,
+                }
+            ),
+        )
+    assert "ios_bundle_id_unverified" in _rules(
+        audit_artifact(str(tmp_path / "ph.zip"), expected_bundle_id="com.example.game")
+    )
+
+    good = {
+        "CFBundleIdentifier": "a.b",
+        "CFBundleShortVersionString": "1",
+        "CFBundleVersion": "1",
+        "ITSAppUsesNonExemptEncryption": False,
+    }
+    _ipa(
+        tmp_path / "unity.ipa",
+        good,
+        extra=[("Payload/G.app/Frameworks/UnityAds.framework/x", b"")],
+    )
+    assert "ios_admob_app_id_missing" not in _rules(
+        audit_artifact(str(tmp_path / "unity.ipa"))
+    )
+
+
+def test_expo_per_platform_runtime_and_disabled_updates():
+    pkg = json.dumps({"dependencies": {"expo-updates": "1"}})
+    android_only = {
+        "expo": {
+            "android": {"runtimeVersion": {"policy": "fingerprint"}},
+            "updates": {"url": "u"},
+        }
+    }
+    report = audit_expo_updates(json.dumps(android_only), "", pkg)
+    missing = [
+        f for f in report["findings"] if f["rule"] == "expo_runtime_version_missing"
+    ]
+    assert len(missing) == 1 and "ios" in missing[0]["issue"]
+    off = {
+        "expo": {
+            "runtimeVersion": {"policy": "fingerprint"},
+            "updates": {"url": "u", "enabled": False},
+        }
+    }
+    assert "expo_updates_disabled" in _rules(
+        audit_expo_updates(json.dumps(off), "", pkg)
+    )

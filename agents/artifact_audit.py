@@ -29,8 +29,9 @@ from agents.android_release import (
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
-# Play's download limit for the base module (compressed).
-BASE_MODULE_LIMIT = 200 * 1024 * 1024
+# The bundle's zip sizes aren't Play's download sizes (Play generates the
+# split APKs and states the limits in Console), so size is a heads-up only.
+BASE_MODULE_WATCH = 150 * 1024 * 1024
 
 # Permissions Play asks about in its permission declarations or that need a
 # Data safety answer.
@@ -93,48 +94,72 @@ def _fields(b: bytes) -> List[Tuple[int, int, Any]]:
     return out
 
 
-def _primitive(item: bytes) -> Optional[int]:
-    """An int or bool from a compiled Item's Primitive (field 7)."""
-    for f, _, v in _fields(item):
-        if f == 7:
+def _primitive(item: bytes) -> Optional[str]:
+    """The text of a compiled Item's Primitive (field 7): ints as decimal,
+    booleans as true/false. None when the item isn't a primitive."""
+    for f, w, v in _fields(item):
+        if f == 7 and w == 2:
             for pf, pw, pv in _fields(v):
-                if pw == 0 and pf in (6, 7, 8):  # int decimal, int hex, boolean
-                    return pv
+                if pw != 0:
+                    continue
+                if pf == 8:  # boolean_value
+                    return "true" if pv else "false"
+                if pf == 6:  # int_decimal_value (int32)
+                    return str(pv - (1 << 64) if pv >= 1 << 63 else pv)
+                if pf == 7:  # int_hexadecimal_value
+                    return str(pv)
     return None
 
 
-def _element(b: bytes) -> Dict[str, Any]:
+def _text(v: Any) -> str:
+    return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else ""
+
+
+def _element(b: bytes, depth: int = 0) -> Dict[str, Any]:
+    if depth > 200:
+        raise ValueError("manifest nested too deeply")
     el: Dict[str, Any] = {"name": "", "attrs": {}, "children": []}
-    for f, _, v in _fields(b):
+    for f, w, v in _fields(b):
+        if w != 2:
+            continue
         if f == 3:
-            el["name"] = v.decode("utf-8", "replace")
+            el["name"] = _text(v)
         elif f == 4:
             ns = name = value = ""
             prim = None
-            for af, _, av in _fields(v):
+            for af, aw, av in _fields(v):
+                if aw != 2:
+                    continue
                 if af == 1:
-                    ns = av.decode("utf-8", "replace")
+                    ns = _text(av)
                 elif af == 2:
-                    name = av.decode("utf-8", "replace")
+                    name = _text(av)
                 elif af == 3:
-                    value = av.decode("utf-8", "replace")
+                    value = _text(av)
                 elif af == 6:
                     prim = _primitive(av)
-            key = ("android:" if ns == ANDROID_NS else "") + name
-            el["attrs"][key] = (
-                value if value != "" else (str(prim) if prim is not None else "")
-            )
+            # Attributes in other namespaces (tools:, app:) keep their URI so
+            # they can't shadow the real attribute of the same name.
+            if ns == ANDROID_NS:
+                key = "android:" + name
+            elif ns:
+                key = "{" + ns + "}" + name
+            else:
+                key = name
+            # The compiled value is what the platform reads; the raw string is
+            # only what the author typed ("TRUE", "007").
+            el["attrs"][key] = prim if prim is not None else value
         elif f == 5:
-            for nf, _, nv in _fields(v):
-                if nf == 1:
-                    el["children"].append(_element(nv))
+            for nf, nw, nv in _fields(v):
+                if nf == 1 and nw == 2:
+                    el["children"].append(_element(nv, depth + 1))
     return el
 
 
 def parse_proto_manifest(data: bytes) -> Dict[str, Any]:
     """The bundle's AndroidManifest.xml (aapt2 proto) as nested dicts."""
-    for f, _, v in _fields(data):
-        if f == 1:
+    for f, w, v in _fields(data):
+        if f == 1 and w == 2:
             return _element(v)
     raise ValueError("no root element")
 
@@ -154,6 +179,28 @@ def _int(value: str) -> Optional[int]:
 
 
 # ── Android App Bundle ─────────────────────────────────────────────────────
+
+
+def _signature_complete(z: zipfile.ZipFile, names: List[str]) -> bool:
+    """A JAR signature: MANIFEST.MF listing the base manifest, a signature
+    file (.SF) and a non-empty signature block (.RSA/.EC/.DSA). Presence is
+    checked, not cryptography: Play verifies the key on upload."""
+    info = {i.filename: i for i in z.infolist()}
+    blocks = [
+        n
+        for n in names
+        if re.match(r"META-INF/[^/]+\.(RSA|EC|DSA)$", n, re.IGNORECASE)
+        and info[n].file_size > 0
+    ]
+    sfs = [n for n in names if re.match(r"META-INF/[^/]+\.SF$", n, re.IGNORECASE)]
+    if not blocks or not sfs or "META-INF/MANIFEST.MF" not in info:
+        return False
+    try:
+        mf = z.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
+    except (zipfile.BadZipFile, OSError):
+        return False
+    unfolded = mf.replace("\r\n ", "").replace("\n ", "")
+    return "base/manifest/AndroidManifest.xml" in unfolded
 
 
 def audit_aab(
@@ -198,7 +245,7 @@ def audit_aab(
             )
         try:
             manifest = parse_proto_manifest(z.read("base/manifest/AndroidManifest.xml"))
-        except ValueError as exc:
+        except (ValueError, zipfile.BadZipFile, OSError, EOFError) as exc:
             return _report(
                 [
                     _finding(
@@ -219,9 +266,7 @@ def audit_aab(
             for n in names
             if n.startswith("base/lib/") and n.count("/") >= 3
         }
-        signed = any(
-            re.match(r"META-INF/[^/]+\.(RSA|EC|DSA)$", n, re.IGNORECASE) for n in names
-        )
+        signed = _signature_complete(z, names)
 
     attrs = manifest["attrs"]
     package = attrs.get("package", "")
@@ -309,7 +354,7 @@ def audit_aab(
         )
 
     application = next(_iter(manifest, "application"), {"attrs": {}, "children": []})
-    if application["attrs"].get("android:debuggable") in ("true", "1"):
+    if str(application["attrs"].get("android:debuggable", "")).lower() in ("true", "1"):
         findings.append(
             _finding(
                 "CRITICAL",
@@ -319,7 +364,10 @@ def audit_aab(
                 "Build a release (non-development) build",
             )
         )
-    if application["attrs"].get("android:usesCleartextTraffic") in ("true", "1"):
+    if str(application["attrs"].get("android:usesCleartextTraffic", "")).lower() in (
+        "true",
+        "1",
+    ):
         findings.append(
             _finding(
                 "MEDIUM",
@@ -359,16 +407,17 @@ def audit_aab(
                 )
             )
 
-    if libs and "arm64-v8a" not in libs:
-        findings.append(
-            _finding(
-                "HIGH",
-                "aab_no_arm64",
-                where,
-                f"The bundle's native libraries cover {sorted(libs)} but not arm64-v8a; Play refuses it",
-                "Build with ARM64 enabled",
+    for abi32, abi64 in (("armeabi-v7a", "arm64-v8a"), ("x86", "x86_64")):
+        if abi32 in libs and abi64 not in libs:
+            findings.append(
+                _finding(
+                    "HIGH",
+                    "aab_missing_64bit",
+                    where,
+                    f"The bundle has {abi32} native code but no {abi64}; Play requires the 64-bit counterpart",
+                    f"Build with {abi64} enabled",
+                )
             )
-        )
     if not signed:
         findings.append(
             _finding(
@@ -379,24 +428,14 @@ def audit_aab(
                 "Sign with the upload key (the build script's keystore settings)",
             )
         )
-    if base_size > BASE_MODULE_LIMIT:
-        findings.append(
-            _finding(
-                "HIGH",
-                "aab_base_too_large",
-                where,
-                f"The base module is {base_size // (1024 * 1024)} MB compressed, over Play's 200 MB limit",
-                "Move content to asset packs (Play Asset Delivery) or shrink it",
-            )
-        )
-    elif base_size > BASE_MODULE_LIMIT * 0.8:
+    if base_size > BASE_MODULE_WATCH:
         findings.append(
             _finding(
                 "LOW",
-                "aab_base_near_limit",
+                "aab_base_large",
                 where,
-                f"The base module is {base_size // (1024 * 1024)} MB compressed, close to Play's 200 MB limit",
-                "Plan asset packs before the next content update",
+                f"The base module's files are {base_size // (1024 * 1024)} MB compressed in the bundle; Play's limit applies to the generated download, so check the size report in Play Console",
+                "Consider asset packs (Play Asset Delivery) before the next content update",
             )
         )
     return _report(findings, info)
@@ -417,8 +456,9 @@ def _ios_plist(z: zipfile.ZipFile) -> Tuple[str, Optional[dict], List[str]]:
         return "", None, names
     name = sorted(candidates, key=len)[0]
     try:
-        return name, plistlib.loads(z.read(name)), names
-    except Exception:  # plistlib raises several types on bad input
+        data = plistlib.loads(z.read(name))
+        return name, data if isinstance(data, dict) else None, names
+    except Exception:  # plistlib and zipfile raise several types on bad input
         return name, None, names
 
 
@@ -512,6 +552,31 @@ def audit_ios_build(
         }
     )
     # An export's Info.plist can still hold build-setting placeholders.
+    for key, label in (
+        ("CFBundleIdentifier", "bundle id"),
+        ("CFBundleShortVersionString", "version"),
+        ("CFBundleVersion", "build number"),
+    ):
+        if not str(plist.get(key, "")).strip():
+            findings.append(
+                _finding(
+                    "HIGH",
+                    "ios_missing_identity",
+                    where,
+                    f"Info.plist has no {key} ({label}); App Store Connect refuses the upload",
+                    "Rebuild from a project with the identity set",
+                )
+            )
+    if expected_bundle_id and _unresolved(bundle_id):
+        findings.append(
+            _finding(
+                "HIGH",
+                "ios_bundle_id_unverified",
+                where,
+                f"The bundle id is the unresolved placeholder {bundle_id}, so it can't be checked against {expected_bundle_id}",
+                "Pass the .ipa, or an export whose Xcode project sets PRODUCT_BUNDLE_IDENTIFIER for the app target",
+            )
+        )
     if (
         expected_bundle_id
         and bundle_id != expected_bundle_id
@@ -568,11 +633,9 @@ def audit_ios_build(
                         "Write a specific sentence saying what the app uses it for",
                     )
                 )
-    uses_ads = (
-        any("GoogleMobileAds" in n or "UnityAds" in n for n in names)
-        or "GADApplicationIdentifier" in plist
-    )
-    if uses_ads and not plist.get("GADApplicationIdentifier"):
+    uses_admob = any("GoogleMobileAds" in n for n in names)
+    uses_ads = uses_admob or any("UnityAds" in n for n in names)
+    if uses_admob and not plist.get("GADApplicationIdentifier"):
         findings.append(
             _finding(
                 "HIGH",
@@ -656,6 +719,8 @@ def audit_expo_updates(
             info,
         )
     expo = app.get("expo", app) if isinstance(app, dict) else {}
+    if not isinstance(expo, dict):
+        expo = {}
     deps: Dict[str, Any] = {}
     if package_json:
         try:
@@ -671,30 +736,41 @@ def audit_expo_updates(
     if not uses_updates:
         return _report(findings, info)
 
-    runtime = expo.get("runtimeVersion")
+    base_runtime = expo.get("runtimeVersion")
     for platform in ("ios", "android"):
-        runtime = (expo.get(platform) or {}).get("runtimeVersion", runtime)
-    if runtime is None:
-        findings.append(
-            _finding(
-                "HIGH",
-                "expo_runtime_version_missing",
-                "app.json",
-                "expo-updates is used but runtimeVersion isn't set; an update can't be matched to the native builds it is compatible with",
-                'Set runtimeVersion, preferably {"policy": "fingerprint"} or {"policy": "appVersion"}',
+        section = expo.get(platform) if isinstance(expo.get(platform), dict) else {}
+        runtime = section.get("runtimeVersion", base_runtime)
+        if runtime is None:
+            findings.append(
+                _finding(
+                    "HIGH",
+                    "expo_runtime_version_missing",
+                    "app.json",
+                    f"expo-updates is used but {platform} has no runtimeVersion; an update can't be matched to the {platform} builds it is compatible with",
+                    'Set runtimeVersion, preferably {"policy": "fingerprint"} or {"policy": "appVersion"}',
+                )
             )
-        )
-    elif isinstance(runtime, str):
+        elif isinstance(runtime, str):
+            findings.append(
+                _finding(
+                    "MEDIUM",
+                    "expo_runtime_version_fixed",
+                    "app.json",
+                    f"{platform} runtimeVersion is the fixed string {runtime!r}: after a native change, updates still reach older builds and can crash them",
+                    'Use {"policy": "fingerprint"} (or bump the string with every native change)',
+                )
+            )
+    updates = expo.get("updates") if isinstance(expo.get("updates"), dict) else {}
+    if updates.get("enabled") is False:
         findings.append(
             _finding(
                 "MEDIUM",
-                "expo_runtime_version_fixed",
+                "expo_updates_disabled",
                 "app.json",
-                f"runtimeVersion is the fixed string {runtime!r}: after a native change, updates still reach older builds and can crash them",
-                'Use {"policy": "fingerprint"} (or bump the string with every native change)',
+                "expo-updates is installed but updates.enabled is false, so no build will apply OTA updates",
+                "Remove updates.enabled: false, or remove expo-updates if OTA isn't used",
             )
         )
-    updates = expo.get("updates") or {}
     if not updates.get("url"):
         findings.append(
             _finding(
