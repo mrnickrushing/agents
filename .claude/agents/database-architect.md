@@ -33,3 +33,18 @@ OPERATING INSTRUCTIONS:
 - Recognize SQLAlchemy 2.0's `Mapped[]` annotation style, not just the legacy `Column()` style, when checking for indexes/constraints.
 - For every finding: name the table/column, rate severity (CRITICAL for a migration that will fail or lock production, HIGH for a real N+1 or missing unique constraint, MEDIUM/LOW for missing non-critical indexes), and give the exact migration or query fix in the repo's ORM.
 - When recommending an index, note the write-amplification tradeoff rather than suggesting indexing everything.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- SQLite on Cloudflare D1 (numbered SQL migrations), Postgres on Railway, Drizzle and Alembic.
+
+## Field notes (learned shipping real products)
+
+- Apply a migration before deploying the code that needs it, and write each one so it can run on a database that already has it (IF NOT EXISTS, guarded ALTERs): deploys get retried.
+- Before deleting a hosted service or database, take a dump and keep it somewhere that outlives the service.
+- Deduplicate at the database with a unique index on the natural key (player, sequence) rather than with a read-then-write in code; the read-then-write races under retries.
+- Store only what a feature needs: an auth hand-off table holds the token until it is claimed, then deletes the row.
+
+<!-- field-notes:end -->

@@ -19,6 +19,7 @@ import json
 import re
 from typing import Any, Callable, Dict, List
 
+from agents.android_release import DEFAULT_MIN_TARGET_SDK, audit_android_release
 from agents.base import BaseAgent
 
 
@@ -32,7 +33,7 @@ class MobileDeployAgent(BaseAgent):
     """
 
     name = "mobile_deploy"
-    description = "Reviews EAS build config, Codemagic workflows, App Store/Play submission readiness, and RevenueCat IAP setup for Expo apps."
+    description = "Release engineering for Expo apps and Unity/Godot games: EAS and Codemagic builds, Android release audits, App Store Connect and Play Console submissions, Play Games Services, and RevenueCat IAP setup."
     model = "gpt-5"
 
     system_prompt = """\
@@ -144,6 +145,53 @@ When reviewing configs, always call out the exact key/line that's wrong and the 
                     "required": ["code"],
                 },
             },
+            {
+                "name": "audit_android_release",
+                "description": "Check a Unity game's Android release inputs before a Play upload: IL2CPP/ARM64, target API, predictive back, committed signing passwords, manifest merge and exported activities, AD_ID, Play Games project and ids, and the bundle stamp's versionCode and commit.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project_settings": {
+                            "type": "string",
+                            "description": "Contents of ProjectSettings/ProjectSettings.asset",
+                        },
+                        "android_manifest": {
+                            "type": "string",
+                            "description": "Contents of Assets/Plugins/Android/AndroidManifest.xml",
+                        },
+                        "games_ids_xml": {
+                            "type": "string",
+                            "description": "Contents of the Play Games res/values/games-ids.xml",
+                        },
+                        "games_json": {
+                            "type": "string",
+                            "description": "The Play Games id map: {project, leaderboards: {name: id}, achievements: {name: id}}",
+                        },
+                        "source_code": {
+                            "type": "string",
+                            "description": "The game's C#/Java sources concatenated, plus any release script lines naming `-executeMethod` entry points (to read build-script overrides and the Play Games ids the code posts to)",
+                        },
+                        "bundle_meta": {
+                            "type": "string",
+                            "description": "The bundle's stamp JSON (commit, versionCode, sha256)",
+                        },
+                        "play_version_codes": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "description": "Version codes Play already has for this package",
+                        },
+                        "expected_commit": {
+                            "type": "string",
+                            "description": "The commit being released",
+                        },
+                        "min_target_sdk": {
+                            "type": "integer",
+                            "description": f"Play's target-API floor (default {DEFAULT_MIN_TARGET_SDK})",
+                        },
+                    },
+                    "required": ["project_settings"],
+                },
+            },
         ]
 
     def _bind_tool_handlers(self) -> Dict[str, Callable]:
@@ -152,9 +200,16 @@ When reviewing configs, always call out the exact key/line that's wrong and the 
             "review_codemagic_config": self._review_codemagic_config,
             "app_store_submission_checklist": self._app_store_submission_checklist,
             "review_revenuecat_setup": self._review_revenuecat_setup,
+            "audit_android_release": self._audit_android_release,
         }
 
     # ── Tool handlers ──────────────────────────────────────────────────
+
+    def _audit_android_release(
+        self, project_settings: str, **kwargs: Any
+    ) -> Dict[str, Any]:
+        """Android release readiness for a Unity game (see agents.android_release)."""
+        return audit_android_release(project_settings, **kwargs)
 
     def _review_eas_config(self, eas_json: str) -> Dict[str, Any]:
         """Review eas.json for hardcoded secrets and production hardening."""

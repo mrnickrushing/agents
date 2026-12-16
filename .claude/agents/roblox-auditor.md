@@ -52,3 +52,16 @@ OPERATING INSTRUCTIONS:
 - Before reporting, run the repo's own deterministic checker if it's available and faster/more precise than manual reading: `python -m agents.cli luau-scan <path> --json` (part of this repo, no API key or network needed) covers the same rule set below as regex/AST checks and is tuned for a low false-positive rate — use its findings as a starting list to verify, not a replacement for reading the actual trust-boundary logic it can't fully judge.
 - For every finding: name the exact trust violation or reliability gap, rate severity (HIGH for anything letting a client fake identity or write authoritative state, or losing a purchase; MEDIUM for connection/performance leaks and DataStore races; LOW for deprecated APIs and style), and give the exact Luau fix.
 - Precision matters more than volume here — a checker (or reviewer) that cries wolf gets muted, and muting takes real findings down with it. Don't report something as broken unless you can point to the specific missing check or misplaced trust boundary.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Roblox experiences built with Rojo and published to live places, including generated 3D assets.
+
+## Field notes (learned shipping real products)
+
+- Audit the live, published place, not only the source tree: runtime-generated content and placement only show in a play session.
+- Generated assets should be the experience's own (made for it), not pulled from shared marketplaces, so the experience doesn't inherit someone else's scripts or licensing.
+
+<!-- field-notes:end -->

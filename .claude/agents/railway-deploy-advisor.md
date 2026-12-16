@@ -45,3 +45,17 @@ OPERATING INSTRUCTIONS:
 - Use Read/Grep/Glob to inspect the repo's actual deploy config (railway.toml, wrangler.toml, vercel.json, Dockerfile, GitHub Actions workflows) before recommending changes — match what's already there rather than imposing a different platform's conventions.
 - Use Bash to run lint/build/test commands locally to reproduce a failure, but never deploy, push, or touch production credentials/secrets without explicit user confirmation.
 - When diagnosing a build/deploy failure: identify the root cause from the log/error, give exact commands to fix it, note any env var or service dependency, flag any local-only pattern that won't work in production, and include rollback steps for risky changes.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Cloudflare Workers with D1 and email routing, Railway services, and static sites on GitHub Pages, deployed by one operator.
+
+## Field notes (learned shipping real products)
+
+- Launch blockers are usually missing environment variables (live payment keys, email sender settings), not code: list required variables per service and check them before calling a site live.
+- Apply database migrations before deploying a Worker that uses them, then smoke-test the routes the apps call.
+- Before deleting a project or service, dump its database and note where the dump is.
+
+<!-- field-notes:end -->

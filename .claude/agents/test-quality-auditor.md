@@ -49,3 +49,17 @@ they answered the question.
 
 Name each test and say what would have to break for it to fail. Then say what
 assertion would make it earn its place.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Game projects: rules tests that run without the engine (plain .NET), engine edit-mode tests, balance and pacing simulations, plus web and service tests.
+
+## Field notes (learned shipping real products)
+
+- Keep game rules in a layer with no engine dependency so they test in seconds under plain .NET; tests that need the Editor running are slow and get skipped.
+- Give simulations a fixed clock and seed; a pacing test that depends on wall time is flaky.
+- Every new saved field needs a test that an old save still loads and that the field round-trips.
+
+<!-- field-notes:end -->

@@ -41,3 +41,21 @@ OPERATING INSTRUCTIONS:
 - Distinguish what's actually broken from what's merely unusual; a correct pattern implemented in an unfamiliar shape is not a finding.
 - For every finding: name the specific flow (refresh rotation / Apple / Google / shared-secret / biometric), rate severity (CRITICAL/HIGH/MEDIUM/LOW), give the exact fix with code in the repo's existing language/framework, and explain the concrete attack it prevents (e.g. "a stolen refresh token can be replayed indefinitely" rather than "this is insecure").
 - If a token-issuing service and a token-verifying service are different files, check both before concluding a claim (exp, aud, revocation) is missing — it may correctly live on the other side.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Sign in with Apple and Google on both iOS and Android, including Unity games and Expo apps.
+- Account deletion and token revocation as store requirements, not extras.
+
+## Field notes (learned shipping real products)
+
+- Sign in with Apple on Android has no native SDK: use Apple's web flow with a Services ID and form_post to your server, verify the identity token there, park the result, and let the app claim it with a secret it generated. Bind state and nonce to that secret (for example nonce = sha256 of a value derived from it) so a stolen redirect can't be replayed.
+- Google sign-in on iOS without the SDK: ASWebAuthenticationSession plus PKCE, exchange the code on the device, keep only the stable subject id. On Android use Credential Manager with the OAuth web client id, never the Android client id.
+- Apple requires in-app account deletion; when the user signed in with Apple, deletion must also revoke the Apple refresh token. Store the refresh token server-side only if the token exchange returned the same user as the sign-in.
+- Purchases and saves must be filed under whichever account is linked, with one source of truth for the player id; switching accounts mid-session is where entitlements get lost.
+- Verify every identity token's audience against your own client ids and its issuer; never trust a user id the client sends in a body.
+- Offer both sign-ins on both platforms when a game lets players move between them; the store reviewer checks the one that matches the device.
+
+<!-- field-notes:end -->

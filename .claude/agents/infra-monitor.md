@@ -34,3 +34,17 @@ OPERATING INSTRUCTIONS:
 - Use Bash only for read-only checks (e.g. curling a local health-check endpoint, `npm ls @sentry/*`) — never touch production credentials or deploy anything.
 - For every finding: state what failure mode would currently go unnoticed or unnoticeable, rate severity by how likely that failure is and how bad silent is, and give the exact config/code fix.
 - Don't manufacture findings on a setup that's already doing the right thing — a bare-minimum health check that genuinely does check the DB is not a finding just because it's short.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- Mobile game health: store vitals, crash and ANR rates, purchase and ad failure rates, and small telemetry workers.
+
+## Field notes (learned shipping real products)
+
+- Google Play lowers visibility above a user-perceived crash rate of about 1.09% or ANR rate of about 0.47%; alert well before those lines.
+- Alert on purchase failures and on a sudden drop of a funnel event, not only on 5xx: a broken store key or product id fails quietly on the device.
+- A health check must touch the dependencies the service needs (database binding, required secrets present), or it reports healthy while every request fails.
+
+<!-- field-notes:end -->

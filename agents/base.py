@@ -92,6 +92,16 @@ class BaseAgent:
         conversation_store: Optional[ConversationStore] = None,
         conversation_store_path: Optional[str] = None,
     ):
+        # What this agent has learned in the field widens its brief; one
+        # source (agents/field_notes.py) also feeds its Claude Code mirror.
+        from agents.field_notes import field_notes_for
+
+        # The effective prompt: an instance value set before this __init__
+        # runs wins over the class's. A prompt assigned after super().__init__()
+        # replaces this one and must call with_field_notes() itself.
+        notes = field_notes_for(getattr(self, "name", ""))
+        if notes and notes not in self.system_prompt:
+            self.system_prompt = self.system_prompt + notes
         self.provider = provider.lower()
         self.api_key = api_key or os.getenv(f"{self.provider.upper()}_API_KEY")
         self.model = model or self.model

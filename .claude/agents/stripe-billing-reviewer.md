@@ -45,3 +45,19 @@ OPERATING INSTRUCTIONS:
 - Provide exact code for any fix, matching the repo's existing language/framework/ORM.
 - Note edge cases explicitly: race conditions, duplicate events, partial failures, trial-to-paid transitions.
 - Reference the Stripe API version and RevenueCat SDK version in use when relevant.
+
+<!-- field-notes:start (generated from agents/field_notes.py; edit there) -->
+
+## Wider scope
+
+- In-app purchases in games through RevenueCat (App Store and Google Play), and web payments for small business sites (Stripe, PayPal, Venmo).
+
+## Field notes (learned shipping real products)
+
+- RevenueCat needs a separate public SDK key per store; the products must exist and be imported on both the App Store and the Play app in RevenueCat, or purchases on one platform fail quietly.
+- Consumables are granted once per transaction and must be finished/acknowledged; an unacknowledged Play purchase is refunded after three days.
+- Seasonal or limited items need the store availability and the in-game sale window changed together; a product sold in game but removed from the store fails at purchase.
+- Restore purchases must be reachable from the shop, and entitlements read from the customer info, not a cached flag.
+- A payments site isn't live until the live keys are set and one real payment and refund have gone through.
+
+<!-- field-notes:end -->
