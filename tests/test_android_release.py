@@ -608,3 +608,25 @@ def test_collect_reads_execute_method_entry_points(tmp_path):
         "-executeMethod Shipyard.BuildPlayBundle"
         in collect_unity_project(str(root))["source_code"]
     )
+
+
+def test_fifth_review_round(tmp_path):
+    root = _project(tmp_path)
+    (root / "Tools").mkdir()
+    (root / "Tools" / "a.sh").write_text('unity -executeMethod "Build.Release"\n')
+    (root / "Tools" / "b.sh").write_text("unity -executeMethod 'Build.Other'\n")
+    src = collect_unity_project(str(root))["source_code"]
+    assert "-executeMethod Build.Release" in src and "-executeMethod Build.Other" in src
+
+    template = GOOD_SETTINGS.replace(
+        "Android: com.example.game", "Android: com.DefaultCompany.thing"
+    )
+    code = (
+        'class B { static void Old() { PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.example.staging"); }\n'
+        '  static void Go() { PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.example.production"); } }\n'
+        "-executeMethod B.Go"
+    )
+    assert (
+        audit_android_release(template, source_code=code)["package"]
+        == "com.example.production"
+    )

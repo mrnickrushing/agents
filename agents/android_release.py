@@ -728,14 +728,11 @@ def audit_android_release(
 
     package = _platform_value(project_settings, "applicationIdentifier")
     if package is None or _TEMPLATE_PACKAGE.search(package):
-        named = re.search(
-            r'SetApplicationIdentifier\s*\(\s*(?:BuildTargetGroup\.Android|NamedBuildTarget\.Android|\w*android\w*)\s*,\s*"([A-Za-z][\w.]+)"'
-            r'|const\s+string\s+\w*Package\w*\s*=\s*"([A-Za-z][\w.]+)"',
-            _strip_comments(source_code or ""),
-            re.IGNORECASE,
-        )
-        if named and package_from_build_allowed(source_code):
-            package = named.group(1) or named.group(2)
+        # The same resolved setter the gate used, so the report and the
+        # verdict never name different packages.
+        built = _built_package(_strip_comments(source_code or ""))
+        if built:
+            package = built
     return {
         "package": package,
         "findings": findings,
@@ -764,6 +761,14 @@ def sha256_of(path: str) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _entry_points(text: str) -> List[str]:
+    """`-executeMethod Class.Method` names in a script, quoted or not."""
+    return [
+        "-executeMethod " + m
+        for m in re.findall(r"-executeMethod\s+[\"']?([\w.]+)", text or "")
+    ]
 
 
 def is_aab(path: str) -> bool:
@@ -822,11 +827,9 @@ def collect_unity_project(root: str) -> Dict[str, Any]:
             for name in files:
                 if name.endswith((".sh", ".yml", ".yaml", ".py", ".ps1")):
                     text = _read(os.path.join(dirpath, name))
-                    sources += re.findall(r"-executeMethod\s+[\w.]+", text)
+                    sources += _entry_points(text)
     for name in ("codemagic.yaml", "codemagic.yml"):
-        sources += re.findall(
-            r"-executeMethod\s+[\w.]+", _read(os.path.join(root, name))
-        )
+        sources += _entry_points(_read(os.path.join(root, name)))
 
     stamp = ""
     android_dir = os.path.join(root, "android")
