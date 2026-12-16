@@ -67,6 +67,7 @@ OPERATING INSTRUCTIONS:
 ## Field notes (learned shipping real products)
 
 - IL2CPP strips code reached only through reflection and keeps class and method names in the binary: flag reflection-only paths without a link.xml or [Preserve], and names that leak internal or shared tooling.
+- For Unity C# and Godot GDScript, run the deterministic checks first (`review_unity_csharp`, `review_gdscript`): unguarded native calls, events never unsubscribed, per-frame lookups, Godot 3 syntax in Godot 4.
 - Platform code belongs behind `#if UNITY_ANDROID && !UNITY_EDITOR` (or the iOS equivalent) so the Editor and the other platform compile unchanged; a missing guard breaks a build no one ran locally.
 - Callbacks from Java or Objective-C arrive through UnitySendMessage on the main thread only if the plugin posts them there; anything else touching Unity objects from a plugin thread crashes on device.
 - PlayerPrefs is not secure storage and not a save file: saves need a versioned format, a reader for every older version, and an atomic write (temp file then rename).

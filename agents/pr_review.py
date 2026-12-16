@@ -403,7 +403,12 @@ class ReviewContext:
     config: ReviewConfig
     graph: Any = None  # CodebaseGraph | None
     pull_request: Dict[str, Any] = field(default_factory=dict)
+    #: The revision the diff's new side is (when the diff came from git), so
+    #: checks that need whole files read them as of that revision rather than
+    #: from a working tree that may be on another branch.
+    head_ref: str = ""
     _file_cache: Dict[str, Optional[str]] = field(default_factory=dict, repr=False)
+    _head_cache: Dict[str, Optional[str]] = field(default_factory=dict, repr=False)
 
     def read_file(self, relative_path: str) -> Optional[str]:
         """Read a file from the working tree, cached; ``None`` when unavailable."""
@@ -421,6 +426,33 @@ class ReviewContext:
         except OSError as exc:
             logger.debug("Could not read %s: %s", relative_path, exc)
         self._file_cache[relative_path] = content
+        return content
+
+    def read_at_head(self, relative_path: str) -> Optional[str]:
+        """A file as of the reviewed revision (``head_ref``), falling back to
+        the working tree when the diff didn't come from git."""
+        if not self.head_ref:
+            return self.read_file(relative_path)
+        if relative_path in self._head_cache:
+            return self._head_cache[relative_path]
+        content: Optional[str] = None
+        try:
+            done = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    self.repo_path,
+                    "show",
+                    f"{self.head_ref}:{relative_path}",
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            if done.returncode == 0 and len(done.stdout) <= _MAX_FILE_BYTES:
+                content = done.stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("git show %s:%s failed: %s", self.head_ref, relative_path, exc)
+        self._head_cache[relative_path] = content
         return content
 
     def config_for(self, path: str) -> ReviewConfig:
@@ -443,7 +475,9 @@ _CODE_EXTS = (
         ".swift",
         ".php",
         ".cs",
+        ".gd",
         ".lua",
+        ".luau",
         ".sql",
     }
 )
@@ -1654,6 +1688,108 @@ def _test_corpus(context: ReviewContext) -> List[str]:
     return contents
 
 
+def _game_findings_on_changes(
+    raws: Sequence[Dict[str, Any]], file_diff: FileDiff
+) -> List[ReviewFinding]:
+    """Findings from a whole-file game check, kept only where the diff
+    changed lines (a review comments on the change, not the whole file)."""
+    changed = file_diff.changed_lines
+    findings = []
+    for raw in raws:
+        line = raw.get("line")
+        if isinstance(line, int) and changed and line not in changed:
+            continue
+        for finding in _findings_from_detector(
+            [raw], file_diff, reviewer="game", category="game", base_confidence=0.7
+        ):
+            if isinstance(line, int):
+                finding.line = line
+            findings.append(finding)
+    return findings
+
+
+def _nearest_in_repo(context: ReviewContext, path: str, name: str) -> str:
+    """The closest `name` at or above `path`'s folder in the repository."""
+    folder = os.path.dirname(path)
+    while True:
+        text = context.read_at_head(os.path.join(folder, name) if folder else name)
+        if text is not None:
+            return text
+        if not folder:
+            return ""
+        folder = os.path.dirname(folder)
+
+
+def _is_roblox(context: ReviewContext, source: str) -> bool:
+    if re.search(
+        r"\bgame:GetService\s*\(|\bInstance\.new\s*\(|\bscript\.Parent\b", source
+    ):
+        return True
+    for marker in ("default.project.json", "wally.toml", "aftman.toml", "rokit.toml"):
+        if context.read_at_head(marker) is not None:
+            return True
+    return False
+
+
+def review_game_code(context: ReviewContext) -> List[ReviewFinding]:
+    """Game reviewer — Unity C#, Godot GDScript and Roblox Luau, with the
+    deterministic checks in agents.game_code and agents.luau_static, run on
+    the changed file and reported on the changed lines."""
+    from agents.game_code import (
+        godot_major_version,
+        review_gdscript,
+        review_unity_csharp,
+    )
+
+    findings: List[ReviewFinding] = []
+    for file_diff in context.files:
+        if not _reviewable(file_diff, context.config):
+            continue
+        ext = file_diff.extension
+        if ext not in (".cs", ".gd", ".lua", ".luau"):
+            continue
+        # The whole changed file, so line numbers are the file's own and
+        # match the diff's changed lines. Without it, skip rather than guess.
+        source = context.read_at_head(file_diff.path)
+        if not source or not source.strip():
+            continue
+        raws: List[Dict[str, Any]] = []
+        try:
+            if ext == ".cs":
+                if not re.search(
+                    r"\bUnityEngine\b|\bMonoBehaviour\b|#if\s+UNITY_", source
+                ):
+                    continue
+                has_link = any(
+                    "link.xml" in files
+                    for _d, _s, files in os.walk(
+                        os.path.join(context.repo_path, "Assets")
+                    )
+                )
+                raws = review_unity_csharp(source, file_diff.path, has_link, cap=None)[
+                    "findings"
+                ]
+            elif ext == ".gd":
+                project = _nearest_in_repo(context, file_diff.path, "project.godot")
+                raws = review_gdscript(source, godot_major_version(project), cap=None)[
+                    "findings"
+                ]
+            else:
+                # Roblox rules only for Roblox code: plain Lua (a queue's
+                # :Remove(), a love2d game) isn't a Roblox Instance.
+                if not _is_roblox(context, source):
+                    continue
+                from agents.luau_static import FILE_RULES
+
+                for rule in FILE_RULES:
+                    raws.extend(dict(f) for f in rule(file_diff.path, source))
+        except Exception as exc:  # one bad file must not stop the review
+            logger.debug("Game check failed on %s: %s", file_diff.path, exc)
+            continue
+        findings.extend(_game_findings_on_changes(raws, file_diff))
+    return findings
+
+
 #: The swarm. Each member runs in parallel over the same review context.
 SWARM: Tuple[Tuple[str, Callable[[ReviewContext], List[ReviewFinding]]], ...] = (
     ("security", review_security),
@@ -1661,6 +1797,7 @@ SWARM: Tuple[Tuple[str, Callable[[ReviewContext], List[ReviewFinding]]], ...] = 
     ("impact", review_impact),
     ("conventions", review_conventions),
     ("performance", review_performance),
+    ("game", review_game_code),
     ("dependencies", review_dependencies),
     ("rules", review_rules),
     ("tests", review_tests),
@@ -2350,8 +2487,10 @@ def run_review(
     repo_path = os.path.realpath(os.path.expanduser(repo_path))
     pull_request = pull_request or {}
 
+    head_ref = ""
     if diff is None:
         diff = diff_from_git(repo_path, base or "HEAD~1", head)
+        head_ref = head
 
     config = config or load_review_config(repo_path, overrides=overrides)
     files = parse_unified_diff(diff)
@@ -2378,6 +2517,7 @@ def run_review(
         config=config,
         graph=graph,
         pull_request=pull_request,
+        head_ref=head_ref,
     )
 
     raw_findings: List[ReviewFinding] = []

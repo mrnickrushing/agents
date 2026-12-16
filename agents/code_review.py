@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, List, Optional
 
+from agents.game_code import review_gdscript, review_unity_csharp
 from agents.base import BaseAgent
 from agents.security_audit import _strip_js_comments
 
@@ -269,6 +270,40 @@ Always provide the fix with code, not just a description of what's wrong.
                     "required": ["code", "event_type"],
                 },
             },
+            {
+                "name": "review_unity_csharp",
+                "description": "Deterministic Unity C# review: Android/iOS native calls outside their #if guards, event subscriptions never removed (and lambdas subscribed to events), per-frame lookups/allocations/logging in Update, async void, reflection by name that IL2CPP stripping breaks, save blobs in PlayerPrefs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "The C# file"},
+                        "path": {
+                            "type": "string",
+                            "description": "Its path in the project (Editor scripts skip player-only checks)",
+                        },
+                        "has_link_xml": {
+                            "type": "boolean",
+                            "description": "Whether the project keeps types with a link.xml",
+                        },
+                    },
+                    "required": ["code"],
+                },
+            },
+            {
+                "name": "review_gdscript",
+                "description": "Deterministic Godot GDScript review: Godot 3 syntax in a Godot 4 project (yield, export var, onready, .instance(), string connect, setget, File.new, Pool*Array, KinematicBody, OS.get_ticks_msec), node lookups and awaits in _process/_physics_process.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "The .gd file"},
+                        "godot_major": {
+                            "type": "integer",
+                            "description": "The project's Godot major version (3 or 4)",
+                        },
+                    },
+                    "required": ["code"],
+                },
+            },
         ]
 
     def _bind_tool_handlers(self) -> Dict[str, Callable]:
@@ -279,7 +314,21 @@ Always provide the fix with code, not just a description of what's wrong.
             "review_zod_validation": self._review_zod_validation,
             "review_expo_integration": self._review_expo_integration,
             "review_stripe_webhook": self._review_stripe_webhook,
+            "review_unity_csharp": self._review_unity_csharp,
+            "review_gdscript": self._review_gdscript,
         }
+
+    def _review_unity_csharp(
+        self, code: str, path: str = "", has_link_xml: bool = False
+    ) -> Dict[str, Any]:
+        """Unity C# checks (agents.game_code)."""
+        return review_unity_csharp(code, path, has_link_xml)
+
+    def _review_gdscript(
+        self, code: str, godot_major: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Godot GDScript checks (agents.game_code)."""
+        return review_gdscript(code, godot_major)
 
     def _review_express_route(
         self, code: str, route_path: str, auth_required: bool = False

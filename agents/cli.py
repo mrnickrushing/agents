@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -128,6 +129,56 @@ EXCLUDED_DIRS = {
     "DevPackages",
     "ServerPackages",
 }
+
+# Generated folders at the root of a Unity project: caches and build output
+# with thousands of files that aren't the project's own source. Only there:
+# elsewhere (src/Library, a .NET obj folder in a web repo) they can be real.
+UNITY_ROOT_EXCLUDED_DIRS = {
+    "Library",
+    "Temp",
+    "Logs",
+    "obj",
+    "UserSettings",
+    "MemoryCaptures",
+    "Builds",
+    "ios",
+    "android",
+}
+# Third-party SDKs vendored under a Unity project's Assets. Assets/Plugins is
+# not here: it holds the game's own Android/iOS plugin code too.
+UNITY_VENDOR_DIRS = {
+    "ExternalDependencyManager",
+    "GoogleMobileAds",
+    "GooglePlayGames",
+    "RevenueCat",
+    "TextMesh Pro",
+    "PlayServicesResolver",
+    "Firebase",
+}
+
+
+def _excluded_dir(name: str, parent: str, unity_roots: set) -> bool:
+    if parent in unity_roots:
+        if name in UNITY_ROOT_EXCLUDED_DIRS:
+            return True
+        if name == "Packages":
+            return False  # Unity's embedded packages are first-party code
+    if name in EXCLUDED_DIRS:
+        return True
+    if name.endswith(
+        (
+            "_BackUpThisFolder_ButDontShipItWithYourGame",
+            "_BurstDebugInformation_DoNotShip",
+        )
+    ):
+        return True
+    if name in UNITY_VENDOR_DIRS:
+        for root in unity_roots:
+            if parent.startswith(os.path.join(root, "Assets")):
+                return True
+    return False
+
+
 MAX_FILE_BYTES = 1_000_000
 
 # Content-pattern rules (glob is None) are meant to scan actual source code —
@@ -162,6 +213,8 @@ NON_CODE_BASENAMES = {
     "gemfile",
 }
 TEXT_EXTENSIONS = CODE_EXTENSIONS | {
+    ".cs",
+    ".gd",
     ".json",
     ".jsonc",
     ".yaml",
@@ -186,6 +239,56 @@ TEXT_EXTENSIONS = CODE_EXTENSIONS | {
     ".example",
     ".entitlements",
 }
+
+
+def _nearest_up(path: str, name: str) -> str:
+    """The closest `name` in the directories above `path`, or ""."""
+    folder = os.path.dirname(os.path.abspath(path))
+    for _ in range(12):
+        candidate = os.path.join(folder, name)
+        if os.path.isfile(candidate):
+            return candidate
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    return ""
+
+
+def _unity_context(path: str) -> Dict[str, Any]:
+    """For a C# file in a Unity project: its path from the project root and
+    whether the project has a link.xml."""
+    settings = _nearest_up(
+        path, os.path.join("ProjectSettings", "ProjectSettings.asset")
+    )
+    if not settings:
+        return {"path": path, "has_link_xml": False}
+    root = os.path.dirname(os.path.dirname(settings))
+    return {"path": os.path.relpath(path, root), "has_link_xml": _has_link_xml(root)}
+
+
+@functools.lru_cache(maxsize=64)
+def _has_link_xml(unity_root: str) -> bool:
+    """Whether a Unity project keeps types from stripping with a link.xml
+    (looked up once per project, not per file)."""
+    for _dirpath, dirs, files in os.walk(os.path.join(unity_root, "Assets")):
+        dirs[:] = [d for d in dirs if d not in UNITY_VENDOR_DIRS]
+        if "link.xml" in files:
+            return True
+    return False
+
+
+def _godot_major(path: str) -> Optional[int]:
+    from agents.game_code import godot_major_version
+
+    project = _nearest_up(path, "project.godot")
+    if not project:
+        return None
+    try:
+        with open(project, encoding="utf-8") as fh:
+            return godot_major_version(fh.read())
+    except OSError:
+        return None
 
 
 def _sibling_text(path: str, name: str) -> str:
@@ -342,11 +445,16 @@ def _iter_files(root: str, diagnostics: Optional[List[Dict[str, Any]]] = None):
     instead of disappearing from the result.
     """
     diagnostics = diagnostics if diagnostics is not None else []
+    unity_roots: set = set()
     for dirpath, dirnames, filenames in os.walk(root):
+        if os.path.isfile(
+            os.path.join(dirpath, "ProjectSettings", "ProjectSettings.asset")
+        ):
+            unity_roots.add(dirpath)
         dirnames[:] = [
             d
             for d in dirnames
-            if d not in EXCLUDED_DIRS
+            if not _excluded_dir(d, dirpath, unity_roots)
             and not d.startswith(("dist-", "build-"))
             and (not d.startswith(".") or d in {".github"})
         ]
@@ -1333,6 +1441,20 @@ RULES: List[
         "stripe_billing",
         "audit_billing_security",
         lambda p, c: {"integration_code": c},
+    ),
+    (
+        "*.cs",
+        r"\bUnityEngine\b|\bMonoBehaviour\b|#if\s+UNITY_",
+        "code_review",
+        "review_unity_csharp",
+        lambda p, c: {"code": c, **_unity_context(p)},
+    ),
+    (
+        "*.gd",
+        None,
+        "code_review",
+        "review_gdscript",
+        lambda p, c: {"code": c, "godot_major": _godot_major(p)},
     ),
     (
         "app.json",

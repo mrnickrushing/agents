@@ -9,7 +9,7 @@ def test_pyproject_has_pypi_metadata():
     project = data["project"]
 
     assert project["name"] == "rushingtech-agents"
-    assert project["version"] == "2.18.0"
+    assert project["version"] == "2.19.0"
     assert project["authors"][0]["name"] == "RushingTech"
     assert project["scripts"]["agents"] == "agents.cli:main"
 
