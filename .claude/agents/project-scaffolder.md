@@ -34,7 +34,7 @@ OPERATING INSTRUCTIONS:
 
 ## Field notes (learned shipping real products)
 
-- Never copy code, class names, art, fonts, sounds or store text from a sibling product into a new one: the store treats shared material across one account's apps as spam (4.3). Write new structure and names for each product.
+- Never copy code, class names, art, fonts, sounds or store text from a sibling product into a new one: apps that look like repackaged copies of each other can be rejected as spam (4.3). Write new structure and names for each product.
 - Plan both sign-ins (Apple and Google) on both platforms, account deletion, a privacy page and store-ready icons from the first commit; retrofitting them is where releases slip.
 
 <!-- field-notes:end -->

@@ -14,7 +14,7 @@ Use `python -m agents.cli scaffold-app-from-figma --app-name <Name> --output <di
 
 ## Field notes (learned shipping real products)
 
-- Apple rejects groups of apps on one account that share code, assets, structure or wording as spam (guideline 4.3). Every scaffold must produce its own names, folder structure, components, fonts and copy; never reuse one app's generated code in another.
-- An app made for a client belongs on the client's own developer account (guideline 4.2.6); scaffold it so it can move there cleanly (no account-specific ids baked in).
+- Apple can reject apps as spam (guideline 4.3) when they look like repackaged copies of one another; a fleet of scaffolded apps sharing code, assets, structure or wording invites it. Every scaffold must produce its own names, folder structure, components, fonts and copy; never reuse one app's generated code in another.
+- Apps made from a commercial template or app-generation service must be submitted by the provider of the app's content (guideline 4.2.6), so an app built for a client may have to live on the client's own developer account; scaffold it so it can move there cleanly (no account-specific ids baked in).
 
 <!-- field-notes:end -->

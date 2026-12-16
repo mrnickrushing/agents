@@ -71,10 +71,10 @@ FIELD_NOTES: Dict[str, Dict[str, List[str]]] = {
         ],
         "notes": [
             "The privacy label and the Data safety form must match what the SDKs actually collect, not what the app's own code does: an ads SDK brings device identifiers and diagnostics, a purchases SDK brings purchase history, analytics brings product interaction. Review the SDK list, then the forms.",
-            "When an ads SDK adds the advertising-id permission and the app promises not to use it, remove the permission in the manifest; otherwise declare 'Device or other IDs' in Data safety.",
-            "Show the consent form (Google UMP or equivalent) before the first ad request in regions that require it; request non-personalised ads until consent is known.",
+            "Data safety follows what is actually collected or shared, not which permissions are present: if an ads SDK uses the advertising id, declare 'Device or other IDs'. If the app promises nothing uses it, remove the AD_ID permission in the manifest so the promise holds.",
+            "Gather consent with Google UMP (or equivalent) before ads: request any ad, personalised or not, only once the consent SDK says ads can be requested (UMP's CanRequestAds()).",
             "App Store Connect now asks China-mainland questions (security assessment, AI-generated content services) before Add for Review; answer them per app from what the code really does.",
-            "Account deletion must be reachable in the app and delete or revoke everything the sign-in created; the privacy policy must describe the same thing the app does.",
+            "Account deletion must be reachable in the app, and Google Play also requires a web link where users can ask for deletion without the app; deletion removes or revokes everything the sign-in created, and the privacy policy describes the same thing.",
             "A privacy policy page that lags behind a new SDK or sign-in is a rejection waiting to happen: update it in the same change as the SDK.",
         ],
     },
@@ -117,8 +117,8 @@ FIELD_NOTES: Dict[str, Dict[str, List[str]]] = {
             "Scaffolds that become separate store apps on one developer account.",
         ],
         "notes": [
-            "Apple rejects groups of apps on one account that share code, assets, structure or wording as spam (guideline 4.3). Every scaffold must produce its own names, folder structure, components, fonts and copy; never reuse one app's generated code in another.",
-            "An app made for a client belongs on the client's own developer account (guideline 4.2.6); scaffold it so it can move there cleanly (no account-specific ids baked in).",
+            "Apple can reject apps as spam (guideline 4.3) when they look like repackaged copies of one another; a fleet of scaffolded apps sharing code, assets, structure or wording invites it. Every scaffold must produce its own names, folder structure, components, fonts and copy; never reuse one app's generated code in another.",
+            "Apps made from a commercial template or app-generation service must be submitted by the provider of the app's content (guideline 4.2.6), so an app built for a client may have to live on the client's own developer account; scaffold it so it can move there cleanly (no account-specific ids baked in).",
         ],
     },
     "fleet_policy": {
@@ -126,9 +126,9 @@ FIELD_NOTES: Dict[str, Dict[str, List[str]]] = {
             "A solo developer's whole fleet: every app and game on one store account, judged together by the store.",
         ],
         "notes": [
-            "Store review judges the account, not just the app: several apps sharing templates, plumbing, class names, art or store text can get rejected together under 4.3 spam. Check every pair of apps for shared code and assets, including 'just the plumbing'.",
+            "Store review can judge an account's apps together: apps that look like repackaged copies of one another (shared templates, plumbing, class names, art or store text) can be rejected together as spam under 4.3. Check every pair of apps for shared code and assets, including 'just the plumbing'.",
             "Compiled games keep class and method names in the binary (IL2CPP), so a shared helper class name is visible even if the source is rewritten; names must be each product's own.",
-            "Client apps on the developer's own account count toward the same pattern; they belong on the client's account.",
+            "Client apps on the developer's own account add to that pattern, and apps built for a content provider may have to be submitted from the provider's own account (4.2.6).",
             "When one app is rejected under 4.3, look for the same issue in every sibling before resubmitting any of them.",
         ],
     },
@@ -257,7 +257,7 @@ FIELD_NOTES: Dict[str, Dict[str, List[str]]] = {
             "New apps and games that will sit beside sibling products on one store account.",
         ],
         "notes": [
-            "Never copy code, class names, art, fonts, sounds or store text from a sibling product into a new one: the store treats shared material across one account's apps as spam (4.3). Write new structure and names for each product.",
+            "Never copy code, class names, art, fonts, sounds or store text from a sibling product into a new one: apps that look like repackaged copies of each other can be rejected as spam (4.3). Write new structure and names for each product.",
             "Plan both sign-ins (Apple and Google) on both platforms, account deletion, a privacy page and store-ready icons from the first commit; retrofitting them is where releases slip.",
         ],
     },
@@ -342,6 +342,13 @@ def field_notes_for(agent_name: str) -> str:
     lines += ["", "FIELD NOTES (learned shipping real products):"]
     lines += [f"- {n}" for n in entry.get("notes", [])]
     return "\n".join(lines)
+
+
+def with_field_notes(agent_name: str, prompt: str) -> str:
+    """`prompt` with the agent's notes appended once (for prompts assigned
+    after BaseAgent.__init__)."""
+    notes = field_notes_for(agent_name)
+    return prompt if not notes or notes in prompt else prompt + notes
 
 
 def mirror_block(agent_name: str) -> str:

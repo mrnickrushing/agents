@@ -14,9 +14,9 @@ Collect the relevant files (workflows, `package.json`, `dependabot.yml`, lockfil
 
 ## Field notes (learned shipping real products)
 
-- Store review judges the account, not just the app: several apps sharing templates, plumbing, class names, art or store text can get rejected together under 4.3 spam. Check every pair of apps for shared code and assets, including 'just the plumbing'.
+- Store review can judge an account's apps together: apps that look like repackaged copies of one another (shared templates, plumbing, class names, art or store text) can be rejected together as spam under 4.3. Check every pair of apps for shared code and assets, including 'just the plumbing'.
 - Compiled games keep class and method names in the binary (IL2CPP), so a shared helper class name is visible even if the source is rewritten; names must be each product's own.
-- Client apps on the developer's own account count toward the same pattern; they belong on the client's account.
+- Client apps on the developer's own account add to that pattern, and apps built for a content provider may have to be submitted from the provider's own account (4.2.6).
 - When one app is rejected under 4.3, look for the same issue in every sibling before resubmitting any of them.
 
 <!-- field-notes:end -->

@@ -131,7 +131,7 @@ def test_manifest_namespace_exported_and_ad_id():
     )
     rules = _rules(audit_android_release(GOOD_SETTINGS, android_manifest=manifest))
     assert {
-        "android_activity_exported_missing",
+        "android_component_exported_missing",
         "android_ad_id_kept",
     } <= rules
     no_ns = GOOD_MANIFEST.replace(
@@ -252,4 +252,161 @@ def test_cli_passes_a_ready_project_and_fails_a_stale_bundle(tmp_path):
 def test_cli_refuses_a_folder_that_is_not_unity(tmp_path):
     result = _cli(str(tmp_path))
     assert result.returncode == 2
-    assert "not a Unity project" in result.stdout
+    assert "not a Unity project" in result.stderr
+
+
+# ── Cases from review (PR #76) ──────────────────────────────────────────────
+
+
+def test_default_floor_is_api_36():
+    report = audit_android_release(
+        GOOD_SETTINGS.replace(
+            "AndroidTargetSdkVersion: 36", "AndroidTargetSdkVersion: 35"
+        )
+    )
+    assert "android_target_sdk_too_low" in _rules(report)
+
+
+def test_commented_or_compared_overrides_do_not_count():
+    settings = GOOD_SETTINGS.replace(
+        "AndroidTargetSdkVersion: 36", "AndroidTargetSdkVersion: 33"
+    ).replace("Android: com.example.game", "Android: com.DefaultCompany.thing")
+    code = (
+        "// PlayerSettings.Android.targetSdkVersion = old;\n"
+        "/* PlayerSettings.SetApplicationIdentifier(android, x); */\n"
+        'if (PlayerSettings.applicationIdentifier == "com.example.game") {}\n'
+    )
+    rules = _rules(audit_android_release(settings, source_code=code))
+    assert {"android_target_sdk_too_low", "android_package_template"} <= rules
+
+
+def test_build_script_target_value_is_judged():
+    low = "const int TargetApi = 33;\nPlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)TargetApi;\n"
+    assert "android_target_sdk_too_low" in _rules(
+        audit_android_release(GOOD_SETTINGS, source_code=low)
+    )
+    named = "PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevel36;\n"
+    assert audit_android_release(GOOD_SETTINGS, source_code=named)["findings"] == []
+
+
+def test_crlf_settings_and_empty_settings():
+    crlf = GOOD_SETTINGS.replace("\n", "\r\n").replace(
+        "    Android: 1", "    Android: 0"
+    )
+    assert "android_not_il2cpp" in _rules(audit_android_release(crlf))
+    empty = audit_android_release("")
+    assert "project_settings_missing" in _rules(empty)
+    assert empty["ready"] is False
+
+
+def test_manifest_components_parsed_not_pattern_matched():
+    service = GOOD_MANIFEST.replace(
+        "</application>",
+        '<service android:name=".Sync"><intent-filter><action android:name="x" /></intent-filter></service></application>',
+    )
+    assert "android_component_exported_missing" in _rules(
+        audit_android_release(GOOD_SETTINGS, android_manifest=service)
+    )
+    self_closing = GOOD_MANIFEST.replace(
+        "<application>", '<application><activity android:name=".Other"/>'
+    )
+    assert "android_component_exported_missing" not in _rules(
+        audit_android_release(GOOD_SETTINGS, android_manifest=self_closing)
+    )
+    aliased = (
+        GOOD_MANIFEST.replace(
+            'xmlns:android="http://schemas.android.com/apk/res/android"',
+            'xmlns:a="http://schemas.android.com/apk/res/android"',
+        )
+        .replace("android:", "a:")
+        .replace('a:name="com.google', 'a:name="com.google')
+    )
+    assert "android_component_exported_missing" not in _rules(
+        audit_android_release(GOOD_SETTINGS, android_manifest=aliased)
+    )
+    broken = audit_android_release(GOOD_SETTINGS, android_manifest=GOOD_MANIFEST[:-30])
+    assert "android_manifest_invalid" in _rules(broken)
+
+
+def test_predictive_back_is_a_warning():
+    settings = GOOD_SETTINGS.replace(
+        "androidPredictiveBackSupport: 0", "androidPredictiveBackSupport: 1"
+    )
+    report = audit_android_release(settings)
+    assert "android_predictive_back_on" in _rules(report)
+    assert report["ready"] is True
+
+
+def test_bundle_stamp_shapes_and_sha():
+    assert "bundle_stamp_unreadable" in _rules(
+        audit_android_release(GOOD_SETTINGS, bundle_meta="[]")
+    )
+    as_text = json.dumps({"commit": "abc", "versionCode": "42", "sha256": "aa"})
+    rules = _rules(
+        audit_android_release(
+            GOOD_SETTINGS,
+            bundle_meta=as_text,
+            play_version_codes=[42],
+            bundle_sha256="bb",
+        )
+    )
+    assert {"bundle_version_code_not_new", "bundle_sha256_mismatch"} <= rules
+    empty = audit_android_release(
+        GOOD_SETTINGS, bundle_meta="{}", expected_commit="abc"
+    )
+    assert {"bundle_commit_missing", "bundle_version_code_missing"} <= _rules(empty)
+    assert empty["ready"] is False
+    assert "bundle_stamp_missing" in _rules(
+        audit_android_release(GOOD_SETTINGS, check_bundle=True)
+    )
+    assert "[]" and audit_android_release(GOOD_SETTINGS, games_json="[]")["findings"]
+
+
+def test_cli_bundle_flag_input_errors_and_verdict(tmp_path):
+    root = _project(tmp_path)
+    stamp = root / "android" / "game.aab.json"
+    (root / "android" / "game.aab").write_bytes(b"bundle")
+    import hashlib
+
+    stamp.write_text(
+        json.dumps(
+            {
+                "commit": "abc123",
+                "versionCode": 12,
+                "sha256": hashlib.sha256(b"bundle").hexdigest(),
+            }
+        )
+    )
+    assert (
+        _cli(str(root), "--bundle", str(stamp), "--play-version-codes", "11").returncode
+        == 0
+    )
+    (root / "android" / "game.aab").write_bytes(b"replaced")
+    swapped = _cli(
+        str(root), "--bundle", str(stamp), "--play-version-codes", "11", "--json"
+    )
+    assert swapped.returncode == 1
+    assert "bundle_sha256_mismatch" in _rules(json.loads(swapped.stdout))
+
+    assert _cli(str(root), "--play-version-codes", "42,nope").returncode == 2
+    assert _cli(str(root), "--bundle", str(root / "missing.json")).returncode == 2
+
+    (root / "ProjectSettings" / "ProjectSettings.asset").write_text(
+        GOOD_SETTINGS.replace(
+            "androidPredictiveBackSupport: 0", "androidPredictiveBackSupport: 1"
+        )
+    )
+    strict = _cli(str(root), "--fail-on", "MEDIUM")
+    assert strict.returncode == 1 and "NOT READY" in strict.stdout
+
+
+def test_base_agent_keeps_an_instance_prompt():
+    class Custom(MobileDeployAgent):
+        def __init__(self):
+            self.system_prompt = "custom prompt"
+            super().__init__()
+
+    agent = Custom()
+    assert agent.system_prompt.startswith("custom prompt")
+    assert "FIELD NOTES" in agent.system_prompt
+    assert "FIELD NOTES" not in MobileDeployAgent.system_prompt

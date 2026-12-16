@@ -9,37 +9,74 @@ from a release script, and MobileDeployAgent exposes it as a tool.
 
 What it checks, and why each matters:
 
-- IL2CPP and ARM64: Play refuses 64-bit-less bundles; Mono builds can't target ARM64.
-- Target API: Play refuses updates below its current target-API floor. `0` means
-  "highest SDK installed", so the shipped target depends on the build machine.
-- Predictive back: with it on, Android 13+ closes the app at the root screen
-  before the game ever sees Back (no "leave?" prompt, lost progress).
+- IL2CPP and ARM64: Play refuses bundles without 64-bit code; Mono can't build ARM64.
+- Target API: Play refuses new apps and updates below its target-API floor.
+  `0` means "highest SDK installed", so the shipped target depends on the
+  build machine. A build script that assigns the target at build time counts,
+  and its value is checked too when it can be read.
+- Predictive back: with it on, Android 13+ can close a Unity game at its root
+  screen before the game sees Back, unless the app registers its own
+  back callback.
 - Signing passwords in ProjectSettings: that file is committed.
-- Manifest: `tools:node` needs the tools namespace (the merge fails without
-  it); an activity with an intent filter needs `android:exported` (API 31+
-  refuses to install it); AD_ID left in means the Data safety form must
-  declare the advertising id.
+- The custom manifest (Assets/Plugins/Android): `tools:` attributes need the
+  tools namespace; activities, aliases, services and receivers with an intent
+  filter need `android:exported` (API 31+ refuses to install otherwise).
+  Libraries merge in more, so these findings cover the custom manifest only;
+  check the merged manifest of a build for the rest.
 - Play Games: the project id the app is built with must be the one the
-  leaderboards and achievements were created in, and every id the code posts
-  to must exist there (a wrong id fails silently on the device).
-- The bundle stamp: its versionCode must be above everything Play already has
-  (Play refuses a reused code), and its commit must be the one being released.
+  leaderboards and achievements live in, and every id the code posts to must
+  exist there (a wrong id fails silently on the device).
+- The bundle and its stamp: the stamp's versionCode must be above everything
+  Play already has, its commit must be the release commit, and the bundle's
+  sha256 must be the one the stamp recorded.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, Iterable, List, Optional
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
-# Play's target-API floor for updates to existing apps. Override with
-# `min_target_sdk` when Google raises it.
-DEFAULT_MIN_TARGET_SDK = 35
+# Play's target-API floor: API 36 for new apps and updates since 31 Aug 2026.
+# Pass `min_target_sdk` when Google raises it again.
+DEFAULT_MIN_TARGET_SDK = 36
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+TOOLS_NS = "http://schemas.android.com/tools"
 
 _PLAY_ID = re.compile(r"\bCgkI[A-Za-z0-9_-]{8,}\b")
+
+
+def _normalise(text: str) -> str:
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _strip_comments(code: str) -> str:
+    """C#/Java source without // and /* */ comments (string contents kept)."""
+    out, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if c == '"':
+            j = i + 1
+            while j < n and code[j] != '"':
+                j += 2 if code[j] == "\\" else 1
+            out.append(code[i : j + 1])
+            i = j + 1
+        elif code.startswith("//", i):
+            j = code.find("\n", i)
+            i = n if j < 0 else j
+        elif code.startswith("/*", i):
+            j = code.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def _setting(text: str, key: str) -> Optional[str]:
@@ -49,7 +86,7 @@ def _setting(text: str, key: str) -> Optional[str]:
 
 
 def _platform_value(text: str, block: str, platform: str = "Android") -> Optional[str]:
-    """`  block:\n    Android: value` — Unity's per-platform maps."""
+    """`  block:\\n    Android: value` — Unity's per-platform maps."""
     m = re.search(
         rf"^  {re.escape(block)}:[ \t]*\n((?:    .*\n?)*)", text, re.MULTILINE
     )
@@ -77,13 +114,30 @@ def _finding(
 _TEMPLATE_PACKAGE = re.compile(
     r"unity\.template|^com\.Unity-?Technologies|^com\.DefaultCompany", re.IGNORECASE
 )
-# A build script (Assets/Editor) that sets these at build time wins over the
-# committed ProjectSettings value, so the committed value isn't what ships.
+# Build-script assignments (Assets/Editor) that win over the committed value.
 _SETS_PACKAGE = re.compile(
-    r"SetApplicationIdentifier\s*\([^;]*Android[^;]*\)|applicationIdentifier\s*=",
-    re.IGNORECASE,
+    r"\bSetApplicationIdentifier\s*\(|\bapplicationIdentifier\s*=(?!=)"
 )
-_SETS_TARGET_SDK = re.compile(r"Android\.targetSdkVersion\s*=")
+_SETS_TARGET_SDK = re.compile(r"\bAndroid\.targetSdkVersion\s*=(?!=)\s*([^;]+);")
+
+
+def _resolve_int(expr: str, code: str) -> Optional[int]:
+    """The integer an assignment's right-hand side names, when it can be read:
+    a literal, AndroidSdkVersions.AndroidApiLevelNN, or an int constant."""
+    m = re.search(r"AndroidApiLevel(\d+)", expr)
+    if m:
+        return int(m.group(1))
+    if re.search(r"AndroidApiLevelAuto", expr):
+        return 0
+    m = re.search(r"\b(\d+)\b", expr)
+    if m:
+        return int(m.group(1))
+    names = re.findall(r"\b([A-Za-z_]\w*)\b", expr)
+    for name in reversed(names):
+        c = re.search(rf"\b(?:const\s+)?int\s+{re.escape(name)}\s*=\s*(\d+)\s*;", code)
+        if c:
+            return int(c.group(1))
+    return None
 
 
 def _check_project_settings(
@@ -91,8 +145,9 @@ def _check_project_settings(
 ) -> List[Dict[str, str]]:
     where = "ProjectSettings/ProjectSettings.asset"
     out: List[Dict[str, str]] = []
-    package_set_at_build = bool(_SETS_PACKAGE.search(source_code))
-    target_set_at_build = bool(_SETS_TARGET_SDK.search(source_code))
+    code = _strip_comments(source_code)
+    package_set_at_build = bool(_SETS_PACKAGE.search(code))
+    target_assignments = _SETS_TARGET_SDK.findall(code)
 
     package = _platform_value(text, "applicationIdentifier")
     if package and _TEMPLATE_PACKAGE.search(package) and not package_set_at_build:
@@ -129,7 +184,8 @@ def _check_project_settings(
         )
 
     arch = _setting(text, "AndroidTargetArchitectures")
-    if arch is not None:
+    sets_arch = re.search(r"\btargetArchitectures\s*=(?!=)[^;]*ARM64", code)
+    if arch is not None and not sets_arch:
         try:
             if not int(arch) & 2:
                 out.append(
@@ -144,13 +200,37 @@ def _check_project_settings(
         except ValueError:
             pass
 
-    target = _setting(text, "AndroidTargetSdkVersion")
-    if target is not None:
+    if target_assignments:
+        # The build script decides; judge its value when it can be read.
+        levels = [_resolve_int(expr, code) for expr in target_assignments]
+        for level in levels:
+            if level is not None and 0 < level < min_target_sdk:
+                out.append(
+                    _finding(
+                        "HIGH",
+                        "android_target_sdk_too_low",
+                        "build script",
+                        f"The build script sets the target API to {level}, below Play's floor of {min_target_sdk}; Play refuses the upload",
+                        f"Raise the build script's target API to {min_target_sdk} or higher and retest",
+                    )
+                )
+            elif level == 0:
+                out.append(
+                    _finding(
+                        "MEDIUM",
+                        "android_target_sdk_automatic",
+                        "build script",
+                        "The build script sets the target API to 'automatic', so the shipped target depends on the build machine's SDK",
+                        f"Set an explicit level (at least {min_target_sdk})",
+                    )
+                )
+    else:
+        target = _setting(text, "AndroidTargetSdkVersion")
         try:
-            level = int(target)
+            level = int(target) if target is not None else None
         except ValueError:
             level = None
-        if level == 0 and not target_set_at_build:
+        if level == 0:
             out.append(
                 _finding(
                     "MEDIUM",
@@ -160,9 +240,7 @@ def _check_project_settings(
                     f"Pin AndroidTargetSdkVersion to an explicit level (at least {min_target_sdk})",
                 )
             )
-        elif (
-            level is not None and 0 < level < min_target_sdk and not target_set_at_build
-        ):
+        elif level is not None and level < min_target_sdk:
             out.append(
                 _finding(
                     "HIGH",
@@ -176,11 +254,11 @@ def _check_project_settings(
     if _setting(text, "androidPredictiveBackSupport") == "1":
         out.append(
             _finding(
-                "HIGH",
+                "MEDIUM",
                 "android_predictive_back_on",
                 where,
-                "Predictive back is on: Android 13+ closes the app at its root screen without the game ever seeing Back",
-                "Set androidPredictiveBackSupport to 0 and handle Back (Escape) in the game",
+                "Predictive back is on: on Android 13+ the root screen can close the game before it sees Back, unless the app registers its own back callback",
+                "Set androidPredictiveBackSupport to 0 and handle Back (Escape) in the game, or register an OnBackInvokedCallback",
             )
         )
 
@@ -201,8 +279,8 @@ def _check_project_settings(
 
 def _check_manifest(text: str, where: str) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
-    if "tools:" in text and "xmlns:tools" not in text:
-        out.append(
+    if re.search(r"\btools:", text) and "xmlns:tools" not in text:
+        return [
             _finding(
                 "HIGH",
                 "android_manifest_tools_namespace",
@@ -210,34 +288,46 @@ def _check_manifest(text: str, where: str) -> List[Dict[str, str]]:
                 "The manifest uses tools: attributes without declaring xmlns:tools, so the manifest merge fails",
                 'Add xmlns:tools="http://schemas.android.com/tools" to the <manifest> element',
             )
-        )
-
-    for m in re.finditer(r"<activity\b([^>]*)>(.*?)</activity>", text, re.DOTALL):
-        attrs, body = m.group(1), m.group(2)
-        if "<intent-filter" in body and "android:exported" not in attrs:
-            name = re.search(r'android:name="([^"]+)"', attrs)
-            out.append(
-                _finding(
-                    "HIGH",
-                    "android_activity_exported_missing",
-                    where,
-                    f"Activity {name.group(1) if name else '(unnamed)'} has an intent filter but no android:exported; Android 12+ refuses to install the app",
-                    'Add android:exported="true" (or "false" if nothing outside the app may start it)',
-                )
+        ]
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        return [
+            _finding(
+                "HIGH",
+                "android_manifest_invalid",
+                where,
+                f"The custom manifest isn't valid XML ({exc}); the build fails at the manifest merge",
+                "Fix the XML",
             )
+        ]
 
-    ad_id = re.search(
-        r"<uses-permission[^>]*com\.google\.android\.gms\.permission\.AD_ID[^>]*>",
-        text,
-    )
-    if ad_id is None or 'tools:node="remove"' not in ad_id.group(0):
+    a = "{%s}" % ANDROID_NS
+    for kind in ("activity", "activity-alias", "service", "receiver"):
+        for el in root.iter(kind):
+            if el.find("intent-filter") is not None and el.get(a + "exported") is None:
+                out.append(
+                    _finding(
+                        "HIGH",
+                        "android_component_exported_missing",
+                        where,
+                        f"<{kind}> {el.get(a + 'name') or '(unnamed)'} has an intent filter but no android:exported; Android 12+ refuses to install the app",
+                        'Add android:exported="true" (or "false" if nothing outside the app may start it)',
+                    )
+                )
+
+    removed = False
+    for el in root.iter("uses-permission"):
+        if el.get(a + "name") == "com.google.android.gms.permission.AD_ID":
+            removed = el.get("{%s}node" % TOOLS_NS) == "remove"
+    if not removed:
         out.append(
             _finding(
                 "INFO",
                 "android_ad_id_kept",
                 where,
-                "The advertising id permission isn't removed; if an ads or analytics SDK merges it in, the app ships with AD_ID",
-                'Either declare "Device or other IDs" in Play\'s Data safety form, or remove it with tools:node="remove"',
+                "The advertising id permission isn't removed; an ads or analytics SDK will merge it in",
+                'Declare in Play\'s Data safety form what the SDKs actually collect or share with it, or remove it with tools:node="remove" if nothing may use it',
             )
         )
     return out
@@ -272,12 +362,14 @@ def _check_play_games(
     try:
         config = json.loads(games_json)
     except json.JSONDecodeError:
+        config = None
+    if not isinstance(config, dict):
         return out + [
             _finding(
                 "MEDIUM",
                 "play_games_config_unreadable",
                 "games.json",
-                "The Play Games id map isn't valid JSON",
+                "The Play Games id map isn't a JSON object",
                 "Regenerate it from the Play Games configuration",
             )
         ]
@@ -296,11 +388,14 @@ def _check_play_games(
 
     known: Dict[str, str] = {}
     for kind in ("leaderboards", "achievements"):
-        for name, play_id in (config.get(kind) or {}).items():
-            known[str(play_id)] = f"{kind[:-1]} {name}"
+        items = config.get(kind) or {}
+        if isinstance(items, dict):
+            for name, play_id in items.items():
+                known[str(play_id)] = f"{kind[:-1]} {name}"
 
-    if source_code and known:
-        used = set(_PLAY_ID.findall(source_code))
+    code = _strip_comments(source_code)
+    if code and known:
+        used = set(_PLAY_ID.findall(code))
         for play_id in sorted(used - set(known)):
             out.append(
                 _finding(
@@ -328,25 +423,41 @@ def _check_bundle(
     bundle_meta: str,
     play_version_codes: Iterable[int],
     expected_commit: str,
+    bundle_sha256: str,
     where: str,
 ) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     try:
         meta = json.loads(bundle_meta)
     except json.JSONDecodeError:
+        meta = None
+    if not isinstance(meta, dict):
         return [
             _finding(
                 "HIGH",
                 "bundle_stamp_unreadable",
                 where,
-                "The bundle's stamp isn't valid JSON, so there's no record of which commit it is",
+                "The bundle's stamp isn't a JSON object, so there's no record of which commit it is",
                 "Rebuild with the project's android-build script",
             )
         ]
 
-    code = meta.get("versionCode")
+    try:
+        code = int(meta.get("versionCode"))
+    except (TypeError, ValueError):
+        code = None
     on_play = [int(c) for c in play_version_codes]
-    if isinstance(code, int) and on_play and code <= max(on_play):
+    if code is None:
+        out.append(
+            _finding(
+                "HIGH",
+                "bundle_version_code_missing",
+                where,
+                "The stamp records no versionCode, so whether Play will take the bundle can't be checked",
+                "Rebuild with the project's android-build script, which stamps the versionCode",
+            )
+        )
+    elif on_play and code <= max(on_play):
         out.append(
             _finding(
                 "HIGH",
@@ -358,7 +469,17 @@ def _check_bundle(
         )
 
     commit = str(meta.get("commit") or "")
-    if expected_commit and commit and not commit.startswith(expected_commit):
+    if not commit:
+        out.append(
+            _finding(
+                "HIGH" if expected_commit else "MEDIUM",
+                "bundle_commit_missing",
+                where,
+                "The bundle's stamp names no commit, so what it contains can't be checked",
+                "Build with the project's android-build script, which stamps the commit",
+            )
+        )
+    elif expected_commit and not commit.startswith(expected_commit):
         out.append(
             _finding(
                 "HIGH",
@@ -368,16 +489,29 @@ def _check_bundle(
                 "Check out the release commit in the Android worktree (discard build-generated edits first) and rebuild",
             )
         )
-    if not commit:
-        out.append(
-            _finding(
-                "MEDIUM",
-                "bundle_commit_missing",
-                where,
-                "The bundle's stamp names no commit, so what it contains can't be checked",
-                "Build with the project's android-build script, which stamps the commit",
+
+    recorded = str(meta.get("sha256") or "").lower()
+    if bundle_sha256:
+        if not recorded:
+            out.append(
+                _finding(
+                    "MEDIUM",
+                    "bundle_sha256_missing",
+                    where,
+                    "The stamp records no sha256, so the bundle next to it can't be matched to it",
+                    "Build with the project's android-build script, which stamps the sha256",
+                )
             )
-        )
+        elif recorded != bundle_sha256.lower():
+            out.append(
+                _finding(
+                    "HIGH",
+                    "bundle_sha256_mismatch",
+                    where,
+                    "The bundle on disk isn't the one the stamp describes (sha256 differs); it was replaced or rebuilt without restamping",
+                    "Rebuild with the project's android-build script",
+                )
+            )
     return out
 
 
@@ -391,35 +525,64 @@ def audit_android_release(
     play_version_codes: Optional[Iterable[int]] = None,
     expected_commit: str = "",
     min_target_sdk: int = DEFAULT_MIN_TARGET_SDK,
+    bundle_sha256: str = "",
+    check_bundle: bool = False,
 ) -> Dict[str, Any]:
     """Check a Unity game's Android release inputs. Every argument but the
-    project settings is optional: a check runs only when its input is given."""
+    project settings is optional: a check runs only when its input is given.
+    With `check_bundle`, a missing stamp is itself a finding."""
+    project_settings = _normalise(project_settings)
     findings: List[Dict[str, str]] = []
-    if project_settings:
+    if not project_settings.strip():
+        findings.append(
+            _finding(
+                "HIGH",
+                "project_settings_missing",
+                "ProjectSettings/ProjectSettings.asset",
+                "No project settings were given, so nothing about the Android build can be checked",
+                "Pass the contents of ProjectSettings/ProjectSettings.asset",
+            )
+        )
+    else:
         findings += _check_project_settings(
             project_settings, int(min_target_sdk), source_code
         )
     if android_manifest:
         findings += _check_manifest(
-            android_manifest, "Assets/Plugins/Android/AndroidManifest.xml"
+            _normalise(android_manifest), "Assets/Plugins/Android/AndroidManifest.xml"
         )
     if games_ids_xml or games_json:
         findings += _check_play_games(games_ids_xml, games_json, source_code)
     if bundle_meta:
         findings += _check_bundle(
-            bundle_meta, play_version_codes or [], expected_commit, "bundle stamp"
+            bundle_meta,
+            play_version_codes or [],
+            expected_commit,
+            bundle_sha256,
+            "bundle stamp",
+        )
+    elif check_bundle:
+        findings.append(
+            _finding(
+                "HIGH",
+                "bundle_stamp_missing",
+                "android/*.aab.json",
+                "A bundle check was asked for but there's no bundle stamp, so nothing proves which commit or versionCode the bundle is",
+                "Build with the project's android-build script, or pass --bundle with the stamp's path",
+            )
         )
 
     findings.sort(key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
     counts = {s: 0 for s in SEVERITY_ORDER}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
-    package = _platform_value(project_settings or "", "applicationIdentifier")
+
+    package = _platform_value(project_settings, "applicationIdentifier")
     if package is None or _TEMPLATE_PACKAGE.search(package):
         named = re.search(
             r'SetApplicationIdentifier\s*\([^,;]+,\s*"([A-Za-z][\w.]+)"'
             r'|const\s+string\s+\w*Package\w*\s*=\s*"([A-Za-z][\w.]+)"',
-            source_code or "",
+            _strip_comments(source_code or ""),
         )
         if named:
             package = named.group(1) or named.group(2)
@@ -445,18 +608,19 @@ def _read(path: str) -> str:
         return ""
 
 
-def _find_first(root: str, names: Iterable[str]) -> str:
-    for name in names:
-        path = os.path.join(root, name)
-        if os.path.isfile(path):
-            return path
-    return ""
+def sha256_of(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def collect_unity_project(root: str) -> Dict[str, Any]:
     """The audit's inputs, read from a Unity project checkout."""
     settings_path = os.path.join(root, "ProjectSettings", "ProjectSettings.asset")
-    plugins = os.path.join(root, "Assets", "Plugins", "Android")
+    assets = os.path.join(root, "Assets")
+    plugins = os.path.join(assets, "Plugins", "Android")
 
     ids_xml = ""
     if os.path.isdir(plugins):
@@ -465,14 +629,19 @@ def collect_unity_project(root: str) -> Dict[str, Any]:
                 ids_xml = _read(os.path.join(dirpath, "games-ids.xml"))
                 break
 
-    games_json_path = _find_first(
-        root, ("docs/play/games.json", "store/play/games.json", "play/games.json")
-    )
+    games_json = ""
+    for name in ("docs/play/games.json", "store/play/games.json", "play/games.json"):
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
+            games_json = _read(path)
+            break
 
+    # The game's own code and its Android plugin glue; other plugin folders
+    # (iOS, third-party SDKs) are left out.
     sources: List[str] = []
-    scripts = os.path.join(root, "Assets")
-    for dirpath, dirs, files in os.walk(scripts):
-        dirs[:] = [d for d in dirs if d not in ("Plugins",) or dirpath != scripts]
+    for dirpath, dirs, files in os.walk(assets):
+        if os.path.normpath(dirpath) == os.path.normpath(assets):
+            dirs[:] = [d for d in dirs if d != "Plugins"]
         for name in files:
             if name.endswith((".cs", ".java", ".kt")):
                 sources.append(_read(os.path.join(dirpath, name)))
@@ -494,7 +663,7 @@ def collect_unity_project(root: str) -> Dict[str, Any]:
         "project_settings": _read(settings_path),
         "android_manifest": _read(os.path.join(plugins, "AndroidManifest.xml")),
         "games_ids_xml": ids_xml,
-        "games_json": _read(games_json_path) if games_json_path else "",
+        "games_json": games_json,
         "source_code": "\n".join(sources),
         "bundle_meta": _read(stamp) if stamp else "",
         "_bundle_path": stamp,

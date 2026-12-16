@@ -3041,38 +3041,69 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
     """Check a Unity game's Android release inputs before a Play upload.
 
     Offline and keyless like luau-scan, so a release script can run it right
-    before building and refuse to go on when it fails.
+    before building and refuse to go on when it fails. Exit codes: 0 ready,
+    1 a finding at or above --fail-on, 2 bad input.
     """
     from agents.android_release import (
         DEFAULT_MIN_TARGET_SDK,
         audit_android_release,
         collect_unity_project,
+        sha256_of,
     )
+
+    def bad_input(message: str) -> None:
+        print(f"android-audit: {message}", file=sys.stderr)
+        raise SystemExit(2)
 
     inputs = collect_unity_project(args.root)
     if not inputs["_settings_found"]:
-        print(
+        bad_input(
             f"{args.root}: no ProjectSettings/ProjectSettings.asset (not a Unity project)"
         )
-        raise SystemExit(2)
-    bundle_path = args.bundle or inputs["_bundle_path"]
-    bundle_meta = inputs["bundle_meta"]
-    if args.bundle:
-        with open(args.bundle, encoding="utf-8") as fh:
-            bundle_meta = fh.read()
-    codes = [int(c) for c in (args.play_version_codes or "").split(",") if c.strip()]
+    try:
+        codes = [
+            int(c) for c in (args.play_version_codes or "").split(",") if c.strip()
+        ]
+    except ValueError:
+        bad_input(
+            f"--play-version-codes must be comma-separated numbers: {args.play_version_codes!r}"
+        )
+
+    check_bundle = bool(args.check_bundle or args.bundle)
+    stamp_path = args.bundle or inputs["_bundle_path"]
+    bundle_meta, bundle_sha = "", ""
+    if check_bundle and stamp_path:
+        try:
+            with open(stamp_path, encoding="utf-8") as fh:
+                bundle_meta = fh.read()
+        except OSError as exc:
+            bad_input(f"can't read the bundle stamp {stamp_path}: {exc}")
+        aab = stamp_path[: -len(".json")] if stamp_path.endswith(".json") else ""
+        if aab and os.path.isfile(aab):
+            bundle_sha = sha256_of(aab)
+
     report = audit_android_release(
         inputs["project_settings"],
         android_manifest=inputs["android_manifest"],
         games_ids_xml=inputs["games_ids_xml"],
         games_json=inputs["games_json"],
         source_code=inputs["source_code"],
-        bundle_meta=bundle_meta if args.check_bundle else "",
+        bundle_meta=bundle_meta,
         play_version_codes=codes,
         expected_commit=args.expected_commit or "",
         min_target_sdk=args.min_target_sdk or DEFAULT_MIN_TARGET_SDK,
+        bundle_sha256=bundle_sha,
+        check_bundle=check_bundle,
     )
-    report["bundle"] = bundle_path if args.check_bundle else None
+    report["bundle"] = stamp_path if check_bundle else None
+
+    order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    threshold = order.get(args.fail_on, -1)
+    blocking = [
+        f for f in report["findings"] if order.get(f["severity"], 9) <= threshold
+    ]
+    report["fail_on"] = args.fail_on
+    report["passes"] = not blocking
 
     if args.json:
         print(json.dumps(report, indent=2))
@@ -3081,11 +3112,7 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
             f"Android release audit: {report['package'] or '(no package)'} in {args.root}"
         )
         counts = report["by_severity"]
-        print(
-            "  "
-            + "   ".join(f"{k} {v}" for k, v in counts.items() if k != "INFO")
-            + f"   INFO {counts.get('INFO', 0)}"
-        )
+        print("  " + "   ".join(f"{k} {v}" for k, v in counts.items()))
         if not report["findings"]:
             print("\nNo findings.")
         for finding in report["findings"]:
@@ -3093,13 +3120,11 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
             print(f"  {finding['file']}")
             print(f"  {finding['issue']}")
             print(f"  fix: {finding['fix']}")
-        print("\nREADY" if report["ready"] else "\nNOT READY")
+        verdict = "READY" if not blocking else "NOT READY"
+        print(f"\n{verdict} (fail-on {args.fail_on})")
 
-    if args.fail_on != "never":
-        order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
-        threshold = order[args.fail_on]
-        if any(order.get(f["severity"], 9) <= threshold for f in report["findings"]):
-            raise SystemExit(1)
+    if blocking:
+        raise SystemExit(1)
 
 
 def cmd_scaffold_figma(args: argparse.Namespace) -> None:
