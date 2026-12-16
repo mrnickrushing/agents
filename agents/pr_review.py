@@ -1726,7 +1726,7 @@ def _is_roblox(context: ReviewContext, source: str) -> bool:
     ):
         return True
     for marker in ("default.project.json", "wally.toml", "aftman.toml", "rokit.toml"):
-        if context.read_file(marker) is not None:
+        if context.read_at_head(marker) is not None:
             return True
     return False
 

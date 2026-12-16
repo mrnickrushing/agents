@@ -254,6 +254,17 @@ def _cond(expr: str) -> Optional[str]:
     e = expr.strip()
     if not e:
         return None
+    # SYMBOL == true / != false and friends (C# allows comparing with literals).
+    e = re.sub(
+        r"\b(\w+)\s*==\s*true\b|\b(\w+)\s*!=\s*false\b",
+        lambda m: m.group(1) or m.group(2),
+        e,
+    )
+    e = re.sub(
+        r"\b(\w+)\s*==\s*false\b|\b(\w+)\s*!=\s*true\b",
+        lambda m: f"!({m.group(1) or m.group(2)})",
+        e,
+    )
     if re.search(r"[^\w\s!&|()]", e) or re.search(r"(?<![&|])[&|](?![&|])", e):
         return None
     e = e.replace("&&", " and ").replace("||", " or ")
@@ -333,6 +344,28 @@ def _guards(text: str) -> Dict[int, str]:
             combined = " and ".join(f"({c})" for c in known)
         result[number] = combined
     return result
+
+
+@functools.lru_cache(maxsize=1024)
+def _covers(outer: str, inner: str) -> bool:
+    """Whether code under condition `inner` compiles whenever code under
+    `outer` does ("" means unconditional)."""
+    if not inner:
+        return True
+    if not outer:
+        return False
+    names = sorted(set(_symbols(outer)) | set(_symbols(inner)))
+    if len(names) > 12:
+        return False
+    for values in itertools.product((False, True), repeat=len(names)):
+        env = dict(zip(names, values))
+        try:
+            holds = eval(outer, {"__builtins__": {}}, env)  # noqa: S307
+            if holds and not eval(inner, {"__builtins__": {}}, env):  # noqa: S307
+                return False
+        except Exception:
+            return False
+    return True
 
 
 def _platform_only(cond: str, symbols: Tuple[str, ...]) -> bool:
@@ -494,15 +527,26 @@ def review_unity_csharp(
             ):
                 continue
             start, end = _enclosing_class(spans, m.start())
-            body = text[start:end] if end else text
+            if not end:
+                start, end = 0, len(text)
+            # This class's own code: nested classes are other objects.
+            body = text[start:end]
+            for ns, ne in spans:
+                if start < ns and ne <= end:
+                    body = (
+                        body[: ns - start]
+                        + _blank(body, ns - start, ne - start)
+                        + body[ne - start :]
+                    )
             unsub = re.compile(
                 rf"(?<![\w.]){re.escape(target)}\s*-=\s*{re.escape(handler)}\s*;"
             )
-            sub_editor_only = _editor_only(event_guards.get(line, ""))
+            # The -= must compile whenever the += does (an iOS-only or
+            # Editor-only -= doesn't clean up a player-build or Android +=).
+            sub_cond = event_guards.get(line, "")
             removed = any(
-                sub_editor_only
-                or not _editor_only(
-                    event_guards.get(_line_of(text, start + u.start()), "")
+                _covers(
+                    sub_cond, event_guards.get(_line_of(text, start + u.start()), "")
                 )
                 for u in unsub.finditer(body)
             )

@@ -498,3 +498,34 @@ def test_pr_review_reads_the_reviewed_revision(tmp_path):
     assert any(
         "AndroidJavaObject" in (x.get("title") or "") for x in result["findings"]
     )
+
+
+def test_round3_cases():
+    cross = cs("""
+        #if UNITY_ANDROID && !UNITY_EDITOR
+        void OnEnable() { Bus.OnTick += Beat; }
+        #endif
+        #if UNITY_IOS && !UNITY_EDITOR
+        void OnDisable() { Bus.OnTick -= Beat; }
+        #endif
+        void Beat() {}
+        """)
+    assert "unity_event_not_unsubscribed" in _rules(review_unity_csharp(cross))
+    same = cs("""
+        #if UNITY_ANDROID && !UNITY_EDITOR
+        void OnEnable() { Bus.OnTick += Beat; }
+        void OnDisable() { Bus.OnTick -= Beat; }
+        #endif
+        void Beat() {}
+        """)
+    assert "unity_event_not_unsubscribed" not in _rules(review_unity_csharp(same))
+    nested = cs("""
+        void OnEnable() { Bus.OnTick += Beat; }
+        void Beat() {}
+        class Inner { void Off() { Bus.OnTick -= Beat; } void Beat() {} }
+        """)
+    assert "unity_event_not_unsubscribed" in _rules(review_unity_csharp(nested))
+    literal = cs(
+        '#if UNITY_ANDROID == true && !UNITY_EDITOR\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    assert review_unity_csharp(literal)["findings"] == []
