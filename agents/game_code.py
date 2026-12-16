@@ -254,21 +254,16 @@ def _cond(expr: str) -> Optional[str]:
     e = expr.strip()
     if not e:
         return None
-    # SYMBOL == true / != false and friends (C# allows comparing with literals).
-    e = re.sub(
-        r"\b(\w+)\s*==\s*true\b|\b(\w+)\s*!=\s*false\b",
-        lambda m: m.group(1) or m.group(2),
-        e,
-    )
-    e = re.sub(
-        r"\b(\w+)\s*==\s*false\b|\b(\w+)\s*!=\s*true\b",
-        lambda m: f"!({m.group(1) or m.group(2)})",
-        e,
-    )
-    if re.search(r"[^\w\s!&|()]", e) or re.search(r"(?<![&|])[&|](?![&|])", e):
+    # Comparisons with literals (`X == true`, `(X) != false`, `true == X`)
+    # evaluate as Python comparisons of booleans.
+    if re.search(r"[^\w\s!&|()=]", e) or re.search(r"(?<![&|])[&|](?![&|])", e):
         return None
+    if re.search(r"(?<![=!])=(?!=)|===", e):
+        return None
+    e = e.replace("!=", " __NE__ ").replace("==", " __EQ__ ")
     e = e.replace("&&", " and ").replace("||", " or ")
     e = re.sub(r"!", " not ", e)
+    e = e.replace("__NE__", "!=").replace("__EQ__", "==")
     e = re.sub(r"\btrue\b", "True", e)
     e = re.sub(r"\bfalse\b", "False", e)
     return e
@@ -278,6 +273,9 @@ def _symbols(py: str) -> List[str]:
     return sorted(
         set(re.findall(r"\b(?!and\b|or\b|not\b|True\b|False\b)[A-Za-z_]\w*\b", py))
     )
+
+
+UNREADABLE = "UNREADABLE_CONDITION"
 
 
 @functools.lru_cache(maxsize=1024)
@@ -318,7 +316,7 @@ def _guards(text: str) -> Dict[int, str]:
 
     def effective(prior: List[Optional[str]], own: Optional[str]) -> Optional[str]:
         if own is None or any(p is None for p in prior):
-            return None
+            return UNREADABLE  # an unknown condition: neither guards nor covers
         return " and ".join([f"not ({p})" for p in prior] + [f"({own})"])
 
     combined = ""
@@ -352,8 +350,7 @@ def _covers(outer: str, inner: str) -> bool:
     `outer` does ("" means unconditional)."""
     if not inner:
         return True
-    if not outer:
-        return False
+    outer = outer or "True"
     names = sorted(set(_symbols(outer)) | set(_symbols(inner)))
     if len(names) > 12:
         return False
@@ -434,6 +431,8 @@ def review_unity_csharp(
         for m in _ANDROID_API.finditer(text):
             line = _line_of(text, m.start())
             cond = guards.get(line, "")
+            if UNREADABLE in cond:
+                continue  # a condition this evaluator can't read: no verdict
             if _platform_only(cond, ANDROID_SYMBOLS) and not _excludes_editor(cond):
                 findings.append(
                     _finding(
@@ -463,6 +462,8 @@ def review_unity_csharp(
                 continue
             line = _line_of(text, m.start())
             cond = guards.get(line, "")
+            if UNREADABLE in cond:
+                continue
             if _platform_only(cond, IOS_SYMBOLS) and not _excludes_editor(cond):
                 findings.append(
                     _finding(
@@ -544,12 +545,18 @@ def review_unity_csharp(
             # The -= must compile whenever the += does (an iOS-only or
             # Editor-only -= doesn't clean up a player-build or Android +=).
             sub_cond = event_guards.get(line, "")
-            removed = any(
-                _covers(
-                    sub_cond, event_guards.get(_line_of(text, start + u.start()), "")
-                )
+            # Together, the -= branches must compile whenever the += does
+            # (e.g. one in #if UNITY_EDITOR and one in its #else).
+            cleanup = [
+                event_guards.get(_line_of(text, start + u.start()), "")
                 for u in unsub.finditer(body)
-            )
+            ]
+            if not cleanup:
+                removed = False
+            elif any(c == "" for c in cleanup):
+                removed = True
+            else:
+                removed = _covers(sub_cond, " or ".join(f"({c})" for c in cleanup))
             if not removed:
                 findings.append(
                     _finding(

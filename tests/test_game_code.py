@@ -529,3 +529,32 @@ def test_round3_cases():
         '#if UNITY_ANDROID == true && !UNITY_EDITOR\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
     )
     assert review_unity_csharp(literal)["findings"] == []
+
+
+def test_round4_cases():
+    editor_cmp = cs("""
+        void OnEnable() { Bus.OnTick += Beat; }
+        #if (UNITY_EDITOR) == true
+        void OnDisable() { Bus.OnTick -= Beat; }
+        #endif
+        void Beat() {}
+        """)
+    assert "unity_event_not_unsubscribed" in _rules(review_unity_csharp(editor_cmp))
+    reversed_cmp = cs(
+        '#if true == UNITY_ANDROID && !UNITY_EDITOR\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    assert review_unity_csharp(reversed_cmp)["findings"] == []
+    both = cs("""
+        void OnEnable() { Bus.OnTick += Beat; }
+        #if UNITY_EDITOR
+        void OnDisable() { Bus.OnTick -= Beat; }
+        #else
+        void OnDestroy() { Bus.OnTick -= Beat; }
+        #endif
+        void Beat() {}
+        """)
+    assert "unity_event_not_unsubscribed" not in _rules(review_unity_csharp(both))
+    odd = cs(
+        '#if UNITY_ANDROID + 1\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    assert review_unity_csharp(odd)["findings"] == []  # unreadable: no verdict
