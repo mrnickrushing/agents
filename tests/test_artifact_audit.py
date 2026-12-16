@@ -505,3 +505,76 @@ def test_corrupt_ios_entries_are_findings(tmp_path):
     data[i + 5] ^= 0xFF
     path.write_bytes(bytes(data))
     assert "ios_archive_corrupt" in _rules(audit_artifact(str(path)))
+
+
+def test_garbage_signature_block_is_rejected(tmp_path):
+    import shutil
+
+    write_aab(tmp_path / "ok.aab")
+    with (
+        zipfile.ZipFile(tmp_path / "ok.aab") as a,
+        zipfile.ZipFile(tmp_path / "junk.aab", "w") as b,
+    ):
+        for item in a.infolist():
+            data = a.read(item.filename)
+            b.writestr(
+                item.filename,
+                os.urandom(300) if item.filename.endswith(".RSA") else data,
+            )
+    report = audit_aab(str(tmp_path / "junk.aab"))
+    if shutil.which("openssl"):
+        assert not report["signed"]
+    else:
+        assert "aab_signature_block_unchecked" in _rules(report)
+
+
+def test_wrapped_sf_lines_and_sections_only(tmp_path):
+    import base64
+    import hashlib
+
+    from tests.aab_fixture import sign
+
+    files = {
+        "base/manifest/AndroidManifest.xml": manifest(),
+        "base/lib/arm64-v8a/libmain.so": b"so",
+    }
+    mf = b"Manifest-Version: 1.0\r\n\r\n"
+    for name, data in files.items():
+        mf += (
+            b"Name: "
+            + name.encode()
+            + b"\r\nSHA-512-Digest: "
+            + base64.b64encode(hashlib.sha512(data).digest())
+            + b"\r\n\r\n"
+        )
+    digest = base64.b64encode(hashlib.sha512(mf).digest())
+    wrapped = (
+        b"Signature-Version: 1.0\r\nSHA-512-Digest-Manifest: "
+        + digest[:40]
+        + b"\r\n "
+        + digest[40:]
+        + b"\r\n"
+    )
+    sections = b"Signature-Version: 1.0\r\n\r\n"
+    raw = mf.split(b"\r\n\r\n")
+    for part in raw[1:]:
+        if not part:
+            continue
+        sec = part + b"\r\n\r\n"
+        name = part.split(b"\r\n")[0][len(b"Name: ") :]
+        sections += (
+            b"Name: "
+            + name
+            + b"\r\nSHA-256-Digest: "
+            + base64.b64encode(hashlib.sha256(sec).digest())
+            + b"\r\n\r\n"
+        )
+    for label, sf in (("wrapped", wrapped), ("sections", sections)):
+        path = tmp_path / f"{label}.aab"
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+            z.writestr("META-INF/MANIFEST.MF", mf)
+            z.writestr("META-INF/UP.SF", sf)
+            z.writestr("META-INF/UP.RSA", sign(sf))
+        assert audit_aab(str(path))["signed"], label

@@ -85,6 +85,70 @@ def manifest(
     return _field(1, root)
 
 
+_SIGNER = {}
+
+
+def sign(content):
+    """A detached CMS signature over `content` with a throwaway self-signed
+    key (what jarsigner writes as the .RSA block). Without openssl, a
+    placeholder block: the audit then reports the block as unchecked."""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return b"sig"
+    if "dir" not in _SIGNER:
+        _SIGNER["dir"] = tempfile.mkdtemp()
+        d = _SIGNER["dir"]
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=test",
+                "-days",
+                "1",
+                "-keyout",
+                os.path.join(d, "k"),
+                "-out",
+                os.path.join(d, "c"),
+            ],
+            check=True,
+            capture_output=True,
+        )
+    d = _SIGNER["dir"]
+    src = os.path.join(d, "content")
+    with open(src, "wb") as fh:
+        fh.write(content)
+    done = subprocess.run(
+        [
+            openssl,
+            "cms",
+            "-sign",
+            "-binary",
+            "-noattr",
+            "-outform",
+            "DER",
+            "-signer",
+            os.path.join(d, "c"),
+            "-inkey",
+            os.path.join(d, "k"),
+            "-in",
+            src,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return done.stdout
+
+
 def write_aab(
     path, manifest_bytes=None, abis=("arm64-v8a",), signed=True, payload=b"dex"
 ):
@@ -121,4 +185,9 @@ def write_aab(
                 + sf_digest
                 + b"\r\n",
             )
-            z.writestr("META-INF/UPLOAD.RSA", b"sig")
+            sf = (
+                b"Signature-Version: 1.0\r\nSHA-384-Digest-Manifest: "
+                + sf_digest
+                + b"\r\n"
+            )
+            z.writestr("META-INF/UPLOAD.RSA", sign(sf))

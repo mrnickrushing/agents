@@ -16,6 +16,7 @@ with a small decoder below; Info.plist with plistlib.
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import re
 import zipfile
@@ -215,21 +216,83 @@ def _manifest_sections(text: str) -> List[Dict[str, str]]:
     return sections
 
 
-def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str]:
-    """Whether the JAR signature hangs together, like `jarsigner -verify`
-    minus the certificate check: for some signer X, a non-empty X.RSA/.EC/.DSA
-    block, an X.SF whose *-Digest-Manifest matches MANIFEST.MF, and every
-    file in the bundle listed in MANIFEST.MF with a matching digest. Play
-    verifies the key itself on upload."""
+def _raw_sections(mf_bytes: bytes) -> List[bytes]:
+    """MANIFEST.MF split into raw sections, each with its trailing blank line,
+    as the .SF per-section digests are computed over."""
+    parts = re.split(rb"(\r\n\r\n|\n\n|\r\r)", mf_bytes)
+    out = []
+    for i in range(0, len(parts) - 1, 2):
+        out.append(parts[i] + parts[i + 1])
+    if len(parts) % 2 == 1 and parts[-1]:
+        out.append(parts[-1])
+    return out
+
+
+def _block_signs(block: bytes, sf: bytes) -> Optional[bool]:
+    """Whether a PKCS#7/CMS block is a valid signature over the .SF, checked
+    with openssl (certificate chain not checked: Play checks the upload key).
+    None when openssl isn't available."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        bp, sp = os.path.join(tmp, "b"), os.path.join(tmp, "s")
+        with open(bp, "wb") as fh:
+            fh.write(block)
+        with open(sp, "wb") as fh:
+            fh.write(sf)
+        try:
+            done = subprocess.run(
+                [
+                    openssl,
+                    "cms",
+                    "-verify",
+                    "-noverify",
+                    "-binary",
+                    "-inform",
+                    "DER",
+                    "-in",
+                    bp,
+                    "-content",
+                    sp,
+                    "-out",
+                    os.devnull,
+                ],
+                capture_output=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return done.returncode == 0
+
+
+def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, bool]:
+    """Whether the JAR signature holds, like `jarsigner -verify` minus the
+    certificate chain: a signer X whose non-empty X.RSA/.EC/.DSA block signs
+    X.SF (checked with openssl when available), X.SF matching MANIFEST.MF
+    (whole-file digest, or per section when signed -sectionsonly), and every
+    file listed in MANIFEST.MF with a matching digest. Returns
+    (ok, problem, block_checked)."""
     info = {i.filename: i for i in z.infolist()}
     if "META-INF/MANIFEST.MF" not in info:
-        return False, "no META-INF/MANIFEST.MF"
+        return False, "no META-INF/MANIFEST.MF", False
     try:
         mf_bytes = z.read("META-INF/MANIFEST.MF")
     except (zipfile.BadZipFile, OSError, EOFError) as exc:
-        return False, f"MANIFEST.MF unreadable ({exc})"
+        return False, f"MANIFEST.MF unreadable ({exc})", False
+    mf_sections = {}
+    for raw in _raw_sections(mf_bytes)[1:]:
+        text = raw.decode("utf-8", "replace").replace("\r\n ", "").replace("\n ", "")
+        m = re.search(r"^Name:\s*(.+?)\s*$", text, re.MULTILINE)
+        if m:
+            mf_sections[m.group(1)] = raw
 
-    signer_ok = False
+    problem = "no signer whose .SF matches MANIFEST.MF"
+    signer_ok, block_checked = False, False
     for name in names:
         m = re.match(r"META-INF/([^/]+)\.(RSA|EC|DSA)$", name, re.IGNORECASE)
         if not m or info[name].file_size == 0:
@@ -240,16 +303,44 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str]:
         if not sf:
             continue
         try:
-            sf_text = z.read(sf).decode("utf-8", "replace")
+            sf_bytes, block = z.read(sf), z.read(name)
         except (zipfile.BadZipFile, OSError, EOFError):
             continue
-        for algo, value in re.findall(
-            r"^([A-Z0-9-]+)-Digest-Manifest:\s*(\S+)", sf_text, re.MULTILINE
-        ):
-            if algo.upper() in _HASHES and _b64digest(algo, [mf_bytes]) == value:
-                signer_ok = True
+        sf_text = (
+            sf_bytes.decode("utf-8", "replace").replace("\r\n ", "").replace("\n ", "")
+        )
+        whole = [
+            (a, v)
+            for a, v in re.findall(
+                r"^([A-Z0-9-]+)-Digest-Manifest:\s*(\S+)", sf_text, re.MULTILINE
+            )
+            if a.upper() in _HASHES
+        ]
+        if whole:
+            matches = any(_b64digest(a, [mf_bytes]) == v for a, v in whole)
+        else:
+            # -sectionsonly: each .SF section digests its MANIFEST.MF section.
+            matches, seen = True, 0
+            for section in sf_text.replace("\r\n", "\n").split("\n\n")[1:]:
+                nm = re.search(r"^Name:\s*(.+?)\s*$", section, re.MULTILINE)
+                dg = re.search(r"^([A-Z0-9-]+)-Digest:\s*(\S+)", section, re.MULTILINE)
+                if not nm or not dg or dg.group(1).upper() not in _HASHES:
+                    continue
+                seen += 1
+                raw = mf_sections.get(nm.group(1))
+                if raw is None or _b64digest(dg.group(1), [raw]) != dg.group(2):
+                    matches = False
+            matches = matches and seen > 0
+        if not matches:
+            continue
+        signs = _block_signs(block, sf_bytes)
+        if signs is False:
+            problem = f"{name} doesn't sign {sf}"
+            continue
+        signer_ok, block_checked = True, signs is True
+        break
     if not signer_ok:
-        return False, "no signer whose .SF matches MANIFEST.MF"
+        return False, problem, False
 
     listed: Dict[str, Tuple[str, str]] = {}
     for section in _manifest_sections(mf_bytes.decode("utf-8", "replace"))[1:]:
@@ -265,16 +356,20 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str]:
         if name.endswith("/") or name.upper().startswith("META-INF/"):
             continue
         if name not in listed:
-            return False, f"{name} isn't covered by the signature"
+            return False, f"{name} isn't covered by the signature", block_checked
         algo, value = listed[name]
         try:
             with z.open(item) as fh:
                 actual = _b64digest(algo, iter(lambda: fh.read(1 << 20), b""))
         except (zipfile.BadZipFile, OSError, EOFError) as exc:
-            return False, f"{name} unreadable ({exc})"
+            return False, f"{name} unreadable ({exc})", block_checked
         if actual != value:
-            return False, f"{name} changed after signing (digest mismatch)"
-    return True, ""
+            return (
+                False,
+                f"{name} changed after signing (digest mismatch)",
+                block_checked,
+            )
+    return True, "", block_checked
 
 
 def audit_aab(
@@ -340,7 +435,7 @@ def audit_aab(
             for n in names
             if n.startswith("base/lib/") and n.count("/") >= 3
         }
-        signed, signature_problem = _signature_status(z, names)
+        signed, signature_problem, block_checked = _signature_status(z, names)
 
     attrs = manifest["attrs"]
     package = attrs.get("package", "")
@@ -361,6 +456,7 @@ def audit_aab(
             "abis": sorted(libs),
             "base_module_bytes": base_size,
             "signed": signed,
+            "signature_block_checked": block_checked,
         }
     )
 
@@ -500,6 +596,16 @@ def audit_aab(
                 where,
                 f"The bundle's signature doesn't hold ({signature_problem}); Play refuses it",
                 "Sign with the upload key (the build script's keystore settings)",
+            )
+        )
+    if signed and not block_checked:
+        findings.append(
+            _finding(
+                "INFO",
+                "aab_signature_block_unchecked",
+                where,
+                "The signature's digests match, but the signature block itself wasn't verified (openssl isn't available)",
+                "Install openssl, or run `jarsigner -verify` on the bundle",
             )
         )
     if base_size > BASE_MODULE_WATCH:
