@@ -244,8 +244,9 @@ def _enclosing_class(spans: List[Tuple[int, int]], index: int) -> Tuple[int, int
 
 # ── Preprocessor ───────────────────────────────────────────────────────────
 
-ANDROID_SYMBOLS = ("UNITY_ANDROID",)
-IOS_SYMBOLS = ("UNITY_IOS", "UNITY_IPHONE")
+ANDROID_SYMBOLS = ("s_UNITY_ANDROID",)
+IOS_SYMBOLS = ("s_UNITY_IOS", "s_UNITY_IPHONE")
+EDITOR_SYMBOLS = ("s_UNITY_EDITOR",)
 
 
 _PP_TOKEN = re.compile(r"\s*(\|\||&&|==|!=|!|\(|\)|[A-Za-z_]\w*)")
@@ -270,6 +271,7 @@ def _cond(expr: str) -> Optional[str]:
     if not tokens:
         return None
     at = [0]
+    depth = [0]
 
     def peek() -> str:
         return tokens[at[0]] if at[0] < len(tokens) else ""
@@ -282,7 +284,11 @@ def _cond(expr: str) -> Optional[str]:
     def primary() -> str:
         token = take()
         if token == "(":
+            depth[0] += 1
+            if depth[0] > 64:
+                raise ValueError("nested too deeply")
             inner = or_expr()
+            depth[0] -= 1
             if take() != ")":
                 raise ValueError("unbalanced")
             return f"({inner})"
@@ -291,14 +297,20 @@ def _cond(expr: str) -> Optional[str]:
         if token == "false":
             return "False"
         if re.fullmatch(r"[A-Za-z_]\w*", token or ""):
-            return token
+            return (
+                "s_" + token
+            )  # never a Python keyword or literal (a symbol may be named True)
         raise ValueError(f"unexpected {token!r}")
 
     def unary() -> str:
-        if peek() == "!":
+        negations = 0
+        while peek() == "!":
             take()
-            return f"(not {unary()})"
-        return primary()
+            negations += 1
+            if negations > 64:
+                raise ValueError("too many negations")
+        inner = primary()
+        return f"(not {inner})" if negations % 2 else inner
 
     def equality() -> str:
         left = unary()
@@ -324,18 +336,16 @@ def _cond(expr: str) -> Optional[str]:
 
     try:
         result = or_expr()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return result if at[0] == len(tokens) else None
 
 
 def _symbols(py: str) -> List[str]:
-    return sorted(
-        set(re.findall(r"\b(?!and\b|or\b|not\b|True\b|False\b)[A-Za-z_]\w*\b", py))
-    )
+    return sorted(set(re.findall(r"\bs_\w+", py)))
 
 
-UNREADABLE = "UNREADABLE_CONDITION"
+UNREADABLE = "s__UNREADABLE_CONDITION"
 
 
 @functools.lru_cache(maxsize=1024)
@@ -430,11 +440,11 @@ def _platform_only(cond: str, symbols: Tuple[str, ...]) -> bool:
 
 
 def _excludes_editor(cond: str) -> bool:
-    return bool(cond) and _never_unless(cond, ("UNITY_EDITOR",), True)
+    return bool(cond) and _never_unless(cond, EDITOR_SYMBOLS, True)
 
 
 def _editor_only(cond: str) -> bool:
-    return bool(cond) and _never_unless(cond, ("UNITY_EDITOR",), False)
+    return bool(cond) and _never_unless(cond, EDITOR_SYMBOLS, False)
 
 
 # ── Unity C# ───────────────────────────────────────────────────────────────

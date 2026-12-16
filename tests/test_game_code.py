@@ -564,7 +564,9 @@ def test_preprocessor_grammar():
     from agents.game_code import _cond
 
     def env_eval(expr, **env):
-        return eval(_cond(expr), {"__builtins__": {}}, env)
+        return eval(
+            _cond(expr), {"__builtins__": {}}, {"s_" + k: v for k, v in env.items()}
+        )
 
     assert env_eval("UNITY_ANDROID == true == false", UNITY_ANDROID=False) is True
     assert env_eval("UNITY_ANDROID == true == false", UNITY_ANDROID=True) is False
@@ -580,3 +582,15 @@ def test_preprocessor_grammar():
         '#if UNITY_ANDROID && true == !UNITY_EDITOR\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
     )
     assert review_unity_csharp(mixed)["findings"] == []
+
+
+def test_symbols_named_like_literals_and_deep_nesting():
+    true_symbol = cs(
+        '#if UNITY_ANDROID == True && !UNITY_EDITOR\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    assert "unity_android_api_unguarded" in _rules(review_unity_csharp(true_symbol))
+    deep = "(" * 210 + "UNITY_ANDROID && !UNITY_EDITOR" + ")" * 210
+    code = cs(
+        "#if " + deep + '\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    review_unity_csharp(code)  # no RecursionError; unreadable gives no verdict
