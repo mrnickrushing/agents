@@ -384,30 +384,52 @@ def test_signature_needs_matching_sf_digest(tmp_path):
     import base64
     import hashlib
 
-    mf = b"Manifest-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: x\r\n"
-    good_sf = (
-        b"Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: "
-        + base64.b64encode(hashlib.sha256(mf).digest())
-        + b"\r\n"
+    write_aab(tmp_path / "ok.aab")
+    assert audit_aab(str(tmp_path / "ok.aab"))["signed"]
+
+    def rewrite(src, dst, change):
+        with zipfile.ZipFile(src) as a, zipfile.ZipFile(dst, "w") as b:
+            for item in a.infolist():
+                data = a.read(item.filename)
+                name, data = change(item.filename, data)
+                if name:
+                    b.writestr(name, data)
+
+    rewrite(
+        tmp_path / "ok.aab",
+        tmp_path / "empty.aab",
+        lambda n, d: (n, b"" if n.endswith(".SF") else d),
+    )
+    assert not audit_aab(str(tmp_path / "empty.aab"))["signed"]
+    rewrite(
+        tmp_path / "ok.aab",
+        tmp_path / "pair.aab",
+        lambda n, d: (n.replace("UPLOAD.RSA", "CERT.RSA"), d),
+    )
+    assert not audit_aab(str(tmp_path / "pair.aab"))["signed"]
+    rewrite(
+        tmp_path / "ok.aab",
+        tmp_path / "asset.aab",
+        lambda n, d: (n, b"swapped" if n.endswith(".dex") else d),
+    )
+    report = audit_aab(str(tmp_path / "asset.aab"))
+    assert (
+        not report["signed"]
+        and "changed after signing" in report["findings"][0]["issue"]
     )
 
-    def bundle(path, sf_name, sf, block_name, block=b"sig"):
-        with zipfile.ZipFile(path, "w") as z:
-            z.writestr("base/manifest/AndroidManifest.xml", manifest())
-            z.writestr("base/lib/arm64-v8a/libmain.so", b"so")
-            z.writestr("META-INF/MANIFEST.MF", mf)
-            z.writestr(sf_name, sf)
-            z.writestr(block_name, block)
+    def add_file(n, d):
+        return n, d
 
-    bundle(tmp_path / "ok.aab", "META-INF/UP.SF", good_sf, "META-INF/UP.RSA")
-    assert audit_aab(str(tmp_path / "ok.aab"))["signed"]
-    bundle(tmp_path / "empty.aab", "META-INF/OTHER.SF", b"", "META-INF/CERT.RSA")
-    assert not audit_aab(str(tmp_path / "empty.aab"))["signed"]
-    bundle(tmp_path / "pair.aab", "META-INF/OTHER.SF", good_sf, "META-INF/CERT.RSA")
-    assert not audit_aab(str(tmp_path / "pair.aab"))["signed"]
-    bad_sf = good_sf.replace(b"Manifest: ", b"Manifest: AAAA")
-    bundle(tmp_path / "digest.aab", "META-INF/UP.SF", bad_sf, "META-INF/UP.RSA")
-    assert not audit_aab(str(tmp_path / "digest.aab"))["signed"]
+    with (
+        zipfile.ZipFile(tmp_path / "ok.aab") as a,
+        zipfile.ZipFile(tmp_path / "extra.aab", "w") as b,
+    ):
+        for item in a.infolist():
+            b.writestr(item.filename, a.read(item.filename))
+        b.writestr("base/assets/injected.bin", b"x")
+    assert not audit_aab(str(tmp_path / "extra.aab"))["signed"]
+    assert base64 and hashlib
 
 
 def test_ios_identity_types_and_unresolved_version(tmp_path):
@@ -458,3 +480,28 @@ def test_more_malformed_inputs(tmp_path):
         }
     )
     assert audit_expo_updates(off, "", pkg)["ready"] is False
+
+
+def test_corrupt_ios_entries_are_findings(tmp_path):
+    path = tmp_path / "x.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(
+            "ios/Info.plist",
+            plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "a.b",
+                    "CFBundleShortVersionString": "1",
+                    "CFBundleVersion": "1",
+                    "ITSAppUsesNonExemptEncryption": False,
+                }
+            ),
+        )
+        z.writestr(
+            "ios/Unity-iPhone.xcodeproj/project.pbxproj",
+            b"PRODUCT_BUNDLE_IDENTIFIER = a.b;" * 50,
+        )
+    data = bytearray(path.read_bytes())
+    i = data.find(b"PRODUCT_BUNDLE_IDENTIFIER")
+    data[i + 5] ^= 0xFF
+    path.write_bytes(bytes(data))
+    assert "ios_archive_corrupt" in _rules(audit_artifact(str(path)))

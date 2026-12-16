@@ -181,31 +181,55 @@ def _int(value: str) -> Optional[int]:
 # ── Android App Bundle ─────────────────────────────────────────────────────
 
 
-def _signature_complete(z: zipfile.ZipFile, names: List[str]) -> bool:
-    """A JAR signature that hangs together: for some signer X, a non-empty
-    X.RSA/.EC/.DSA block, an X.SF whose `*-Digest-Manifest` matches this
-    MANIFEST.MF, and a MANIFEST.MF that lists the base manifest. The block's
-    cryptography isn't verified here; Play checks the key on upload."""
+_HASHES = {
+    "SHA-512": "sha512",
+    "SHA-384": "sha384",
+    "SHA-256": "sha256",
+    "SHA1": "sha1",
+    "SHA-1": "sha1",
+}
+
+
+def _b64digest(algo: str, data_iter: Iterable[bytes]) -> str:
     import base64
     import hashlib
 
+    h = hashlib.new(_HASHES[algo.upper()])
+    for chunk in data_iter:
+        h.update(chunk)
+    return base64.b64encode(h.digest()).decode()
+
+
+def _manifest_sections(text: str) -> List[Dict[str, str]]:
+    """MANIFEST.MF as sections of {header: value}, continuation lines joined."""
+    text = text.replace("\r\n", "\n").replace("\n ", "")
+    sections = []
+    for block in text.split("\n\n"):
+        entry: Dict[str, str] = {}
+        for line in block.split("\n"):
+            if ":" in line:
+                key, value = line.split(":", 1)
+                entry[key.strip()] = value.strip()
+        if entry:
+            sections.append(entry)
+    return sections
+
+
+def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str]:
+    """Whether the JAR signature hangs together, like `jarsigner -verify`
+    minus the certificate check: for some signer X, a non-empty X.RSA/.EC/.DSA
+    block, an X.SF whose *-Digest-Manifest matches MANIFEST.MF, and every
+    file in the bundle listed in MANIFEST.MF with a matching digest. Play
+    verifies the key itself on upload."""
     info = {i.filename: i for i in z.infolist()}
     if "META-INF/MANIFEST.MF" not in info:
-        return False
+        return False, "no META-INF/MANIFEST.MF"
     try:
         mf_bytes = z.read("META-INF/MANIFEST.MF")
-    except (zipfile.BadZipFile, OSError, EOFError):
-        return False
-    unfolded = (
-        mf_bytes.decode("utf-8", "replace").replace("\r\n ", "").replace("\n ", "")
-    )
-    if "base/manifest/AndroidManifest.xml" not in unfolded:
-        return False
-    digests = {
-        "SHA-256": base64.b64encode(hashlib.sha256(mf_bytes).digest()).decode(),
-        "SHA1": base64.b64encode(hashlib.sha1(mf_bytes).digest()).decode(),
-        "SHA-1": base64.b64encode(hashlib.sha1(mf_bytes).digest()).decode(),
-    }
+    except (zipfile.BadZipFile, OSError, EOFError) as exc:
+        return False, f"MANIFEST.MF unreadable ({exc})"
+
+    signer_ok = False
     for name in names:
         m = re.match(r"META-INF/([^/]+)\.(RSA|EC|DSA)$", name, re.IGNORECASE)
         if not m or info[name].file_size == 0:
@@ -222,9 +246,35 @@ def _signature_complete(z: zipfile.ZipFile, names: List[str]) -> bool:
         for algo, value in re.findall(
             r"^([A-Z0-9-]+)-Digest-Manifest:\s*(\S+)", sf_text, re.MULTILINE
         ):
-            if digests.get(algo.upper()) == value:
-                return True
-    return False
+            if algo.upper() in _HASHES and _b64digest(algo, [mf_bytes]) == value:
+                signer_ok = True
+    if not signer_ok:
+        return False, "no signer whose .SF matches MANIFEST.MF"
+
+    listed: Dict[str, Tuple[str, str]] = {}
+    for section in _manifest_sections(mf_bytes.decode("utf-8", "replace"))[1:]:
+        entry = section.get("Name")
+        for key, value in section.items():
+            if (
+                entry
+                and key.endswith("-Digest")
+                and key[: -len("-Digest")].upper() in _HASHES
+            ):
+                listed[entry] = (key[: -len("-Digest")], value)
+    for name, item in info.items():
+        if name.endswith("/") or name.upper().startswith("META-INF/"):
+            continue
+        if name not in listed:
+            return False, f"{name} isn't covered by the signature"
+        algo, value = listed[name]
+        try:
+            with z.open(item) as fh:
+                actual = _b64digest(algo, iter(lambda: fh.read(1 << 20), b""))
+        except (zipfile.BadZipFile, OSError, EOFError) as exc:
+            return False, f"{name} unreadable ({exc})"
+        if actual != value:
+            return False, f"{name} changed after signing (digest mismatch)"
+    return True, ""
 
 
 def audit_aab(
@@ -290,7 +340,7 @@ def audit_aab(
             for n in names
             if n.startswith("base/lib/") and n.count("/") >= 3
         }
-        signed = _signature_complete(z, names)
+        signed, signature_problem = _signature_status(z, names)
 
     attrs = manifest["attrs"]
     package = attrs.get("package", "")
@@ -448,7 +498,7 @@ def audit_aab(
                 "HIGH",
                 "aab_unsigned",
                 where,
-                "The bundle has no signature in META-INF; Play refuses an unsigned upload",
+                f"The bundle's signature doesn't hold ({signature_problem}); Play refuses it",
                 "Sign with the upload key (the build script's keystore settings)",
             )
         )
@@ -538,20 +588,21 @@ def audit_ios_build(
         )
     with z:
         plist_name, plist, names = _ios_plist(z)
+        corrupt: List[str] = []
         pbx = ""
         for n in names:
             if n.endswith(".xcodeproj/project.pbxproj"):
                 try:
                     pbx += z.read(n).decode("utf-8", "replace")
-                except (zipfile.BadZipFile, OSError, EOFError):
-                    pass
+                except (zipfile.BadZipFile, OSError, EOFError) as exc:
+                    corrupt.append(f"{n} ({exc})")
         entitlements = ""
         for n in names:
             if n.endswith(("archived-expanded-entitlements.xcent", ".entitlements")):
                 try:
                     entitlements += z.read(n).decode("utf-8", "replace")
-                except (KeyError, zipfile.BadZipFile, OSError, EOFError):
-                    pass
+                except (KeyError, zipfile.BadZipFile, OSError, EOFError) as exc:
+                    corrupt.append(f"{n} ({exc})")
     if plist is None:
         return _report(
             [
@@ -564,6 +615,16 @@ def audit_ios_build(
                 )
             ],
             info,
+        )
+    for entry in corrupt:
+        findings.append(
+            _finding(
+                "HIGH",
+                "ios_archive_corrupt",
+                where,
+                f"An entry in the archive is corrupt: {entry}",
+                "Re-export or rebuild; don't upload a damaged archive",
+            )
         )
     is_ipa = plist_name.startswith("Payload/")
     bundle_id = _expand(str(plist.get("CFBundleIdentifier", "")), pbx)

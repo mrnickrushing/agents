@@ -88,22 +88,37 @@ def manifest(
 def write_aab(
     path, manifest_bytes=None, abis=("arm64-v8a",), signed=True, payload=b"dex"
 ):
-    with zipfile.ZipFile(path, "w") as z:
-        z.writestr("base/manifest/AndroidManifest.xml", manifest_bytes or manifest())
-        z.writestr("base/dex/classes.dex", payload)
-        for abi in abis:
-            z.writestr(f"base/lib/{abi}/libmain.so", b"so")
-        if signed:
-            import base64
-            import hashlib
+    """A bundle signed the way jarsigner lays it out: every file's digest in
+    MANIFEST.MF, MANIFEST.MF's digest in UPLOAD.SF, and a signature block."""
+    import base64
+    import hashlib
 
-            mf = b"Manifest-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: x\r\n"
-            digest = base64.b64encode(hashlib.sha256(mf).digest())
+    files = {
+        "base/manifest/AndroidManifest.xml": manifest_bytes or manifest(),
+        "base/dex/classes.dex": payload,
+    }
+    for abi in abis:
+        files[f"base/lib/{abi}/libmain.so"] = b"so"
+    with zipfile.ZipFile(path, "w") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+        if signed:
+            mf = b"Manifest-Version: 1.0\r\n\r\n"
+            for name, data in files.items():
+                digest = base64.b64encode(hashlib.sha256(data).digest())
+                mf += (
+                    b"Name: "
+                    + name.encode()
+                    + b"\r\nSHA-256-Digest: "
+                    + digest
+                    + b"\r\n\r\n"
+                )
+            sf_digest = base64.b64encode(hashlib.sha384(mf).digest())
             z.writestr("META-INF/MANIFEST.MF", mf)
             z.writestr(
                 "META-INF/UPLOAD.SF",
-                b"Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: "
-                + digest
+                b"Signature-Version: 1.0\r\nSHA-384-Digest-Manifest: "
+                + sf_digest
                 + b"\r\n",
             )
             z.writestr("META-INF/UPLOAD.RSA", b"sig")
