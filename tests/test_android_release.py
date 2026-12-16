@@ -630,3 +630,14 @@ def test_fifth_review_round(tmp_path):
         audit_android_release(template, source_code=code)["package"]
         == "com.example.production"
     )
+
+
+def test_build_package_wins_over_a_valid_committed_one():
+    code = 'class B { static void Go() { PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.example.production"); } }\n-executeMethod B.Go'
+    staging = GOOD_SETTINGS.replace(
+        "Android: com.example.game", "Android: com.example.staging"
+    )
+    assert (
+        audit_android_release(staging, source_code=code)["package"]
+        == "com.example.production"
+    )

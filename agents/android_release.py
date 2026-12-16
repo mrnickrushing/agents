@@ -727,12 +727,11 @@ def audit_android_release(
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
 
     package = _platform_value(project_settings, "applicationIdentifier")
-    if package is None or _TEMPLATE_PACKAGE.search(package):
-        # The same resolved setter the gate used, so the report and the
-        # verdict never name different packages.
-        built = _built_package(_strip_comments(source_code or ""))
-        if built:
-            package = built
+    # A package the build script sets (the same one the gate resolved) is the
+    # one that ships, so it wins over the committed value for the report too.
+    built = _built_package(_strip_comments(source_code or ""))
+    if built:
+        package = built
     return {
         "package": package,
         "findings": findings,
