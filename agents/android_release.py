@@ -115,29 +115,51 @@ _TEMPLATE_PACKAGE = re.compile(
     r"unity\.template|^com\.Unity-?Technologies|^com\.DefaultCompany", re.IGNORECASE
 )
 # Build-script assignments (Assets/Editor) that win over the committed value.
+# Only assignments tied to Android count: an iOS-only identifier setter says
+# nothing about the Android package.
 _SETS_PACKAGE = re.compile(
-    r"\bSetApplicationIdentifier\s*\(|\bapplicationIdentifier\s*=(?!=)"
+    r"\bSetApplicationIdentifier\s*\(\s*(?:BuildTargetGroup\.Android|NamedBuildTarget\.Android|\w*android\w*)\s*,",
+    re.IGNORECASE,
 )
 _SETS_TARGET_SDK = re.compile(r"\bAndroid\.targetSdkVersion\s*=(?!=)\s*([^;]+);")
+_SETS_ARCH = re.compile(r"\bAndroid\.targetArchitectures\s*=(?!=)\s*([^;]+);")
+# A right-hand side simple enough to read: an optional cast around one literal,
+# one AndroidSdkVersions member, or one int constant's name.
+_SIMPLE_RHS = re.compile(
+    r"^\s*(?:\(\s*AndroidSdkVersions\s*\)\s*)?\(?\s*"
+    r"(?:(?P<lit>\d+)|AndroidSdkVersions\.AndroidApiLevel(?P<enum>\d+|Auto)|(?P<name>[A-Za-z_]\w*))"
+    r"\s*\)?\s*$"
+)
 
 
 def _resolve_int(expr: str, code: str) -> Optional[int]:
-    """The integer an assignment's right-hand side names, when it can be read:
-    a literal, AndroidSdkVersions.AndroidApiLevelNN, or an int constant."""
-    m = re.search(r"AndroidApiLevel(\d+)", expr)
-    if m:
-        return int(m.group(1))
-    if re.search(r"AndroidApiLevelAuto", expr):
-        return 0
-    m = re.search(r"\b(\d+)\b", expr)
-    if m:
-        return int(m.group(1))
-    names = re.findall(r"\b([A-Za-z_]\w*)\b", expr)
-    for name in reversed(names):
-        c = re.search(rf"\b(?:const\s+)?int\s+{re.escape(name)}\s*=\s*(\d+)\s*;", code)
-        if c:
-            return int(c.group(1))
-    return None
+    """The API level an assignment's right-hand side names, or None when it
+    can't be read for certain (arithmetic, method calls, several names)."""
+    m = _SIMPLE_RHS.match(expr)
+    if not m:
+        return None
+    if m.group("lit"):
+        return int(m.group("lit"))
+    if m.group("enum"):
+        return 0 if m.group("enum") == "Auto" else int(m.group("enum"))
+    name = m.group("name")
+    # `int Name = 36;` or one of several declarators: `const int A = 36, B = 24;`
+    c = re.findall(
+        rf"\bint\s+(?:[A-Za-z_]\w*\s*=\s*\d+\s*,\s*)*{re.escape(name)}\s*=\s*(\d+)\s*[,;]",
+        code,
+    )
+    return int(c[0]) if len(set(c)) == 1 else None
+
+
+def _arch_includes_arm64(expr: str) -> Optional[bool]:
+    """Whether a targetArchitectures assignment keeps ARM64; None if unclear."""
+    if "~" in expr or "&" in expr or "^" in expr:
+        return None
+    parts = [p.strip() for p in expr.split("|")]
+    names = [p.rsplit(".", 1)[-1] for p in parts]
+    if not all(re.fullmatch(r"ARMv7|ARM64|X86|X86_64|All", n) for n in names):
+        return None
+    return "ARM64" in names or "All" in names
 
 
 def _check_project_settings(
@@ -147,7 +169,6 @@ def _check_project_settings(
     out: List[Dict[str, str]] = []
     code = _strip_comments(source_code)
     package_set_at_build = bool(_SETS_PACKAGE.search(code))
-    target_assignments = _SETS_TARGET_SDK.findall(code)
 
     package = _platform_value(text, "applicationIdentifier")
     if package and _TEMPLATE_PACKAGE.search(package) and not package_set_at_build:
@@ -156,7 +177,7 @@ def _check_project_settings(
                 "HIGH",
                 "android_package_template",
                 where,
-                f"The Android package is Unity's template id ({package}), and no build script sets the real one",
+                f"The Android package is Unity's template id ({package}), and no build script sets the Android one",
                 "Set Player Settings > Android > Package Name to the package registered in Play Console",
             )
         )
@@ -183,11 +204,23 @@ def _check_project_settings(
             )
         )
 
-    arch = _setting(text, "AndroidTargetArchitectures")
-    sets_arch = re.search(r"\btargetArchitectures\s*=(?!=)[^;]*ARM64", code)
-    if arch is not None and not sets_arch:
+    # Architectures: a readable build-script assignment decides; an unreadable
+    # one leaves the committed value in force (and says so).
+    arch_overrides = [_arch_includes_arm64(e) for e in _SETS_ARCH.findall(code)]
+    if any(v is False for v in arch_overrides):
+        out.append(
+            _finding(
+                "HIGH",
+                "android_no_arm64",
+                "build script",
+                "The build script sets target architectures without ARM64; Play refuses bundles without 64-bit code",
+                "Include AndroidArchitecture.ARM64 in the build script's targetArchitectures",
+            )
+        )
+    elif not any(v is True for v in arch_overrides):
+        arch = _setting(text, "AndroidTargetArchitectures")
         try:
-            if not int(arch) & 2:
+            if arch is not None and not int(arch) & 2:
                 out.append(
                     _finding(
                         "HIGH",
@@ -200,54 +233,46 @@ def _check_project_settings(
         except ValueError:
             pass
 
-    if target_assignments:
-        # The build script decides; judge its value when it can be read.
-        levels = [_resolve_int(expr, code) for expr in target_assignments]
-        for level in levels:
-            if level is not None and 0 < level < min_target_sdk:
-                out.append(
-                    _finding(
-                        "HIGH",
-                        "android_target_sdk_too_low",
-                        "build script",
-                        f"The build script sets the target API to {level}, below Play's floor of {min_target_sdk}; Play refuses the upload",
-                        f"Raise the build script's target API to {min_target_sdk} or higher and retest",
-                    )
-                )
-            elif level == 0:
-                out.append(
-                    _finding(
-                        "MEDIUM",
-                        "android_target_sdk_automatic",
-                        "build script",
-                        "The build script sets the target API to 'automatic', so the shipped target depends on the build machine's SDK",
-                        f"Set an explicit level (at least {min_target_sdk})",
-                    )
-                )
+    # Target API: only readable build-script values replace the committed one.
+    levels = [_resolve_int(expr, code) for expr in _SETS_TARGET_SDK.findall(code)]
+    readable = [lv for lv in levels if lv is not None]
+    if any(lv is None for lv in levels):
+        out.append(
+            _finding(
+                "INFO",
+                "android_target_sdk_unresolved",
+                "build script",
+                "A build script assigns the target API with an expression this audit can't read; the committed value is checked instead",
+                "Assign a literal, an AndroidSdkVersions member or a single int constant",
+            )
+        )
+    if readable:
+        candidates = [("build script", lv) for lv in readable]
     else:
         target = _setting(text, "AndroidTargetSdkVersion")
         try:
-            level = int(target) if target is not None else None
+            candidates = [(where, int(target))] if target is not None else []
         except ValueError:
-            level = None
+            candidates = []
+    for source, level in candidates:
         if level == 0:
             out.append(
                 _finding(
                     "MEDIUM",
                     "android_target_sdk_automatic",
-                    where,
-                    "Target API is 'Automatic (highest installed)', so the shipped target depends on which SDK the build machine has",
-                    f"Pin AndroidTargetSdkVersion to an explicit level (at least {min_target_sdk})",
+                    source,
+                    "Target API is 'automatic (highest installed)', so the shipped target depends on which SDK the build machine has",
+                    f"Set an explicit target API (at least {min_target_sdk})",
                 )
             )
-        elif level is not None and level < min_target_sdk:
+        elif level < min_target_sdk:
             out.append(
                 _finding(
                     "HIGH",
                     "android_target_sdk_too_low",
-                    where,
+                    source,
                     f"Target API {level} is below Play's floor of {min_target_sdk}; Play refuses the upload",
-                    f"Raise AndroidTargetSdkVersion to {min_target_sdk} or higher and retest",
+                    f"Raise the target API to {min_target_sdk} or higher and retest",
                 )
             )
 
@@ -279,7 +304,8 @@ def _check_project_settings(
 
 def _check_manifest(text: str, where: str) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
-    if re.search(r"\btools:", text) and "xmlns:tools" not in text:
+    bare = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    if re.search(r"\stools:\w+\s*=", bare) and "xmlns:tools" not in bare:
         return [
             _finding(
                 "HIGH",
@@ -291,6 +317,8 @@ def _check_manifest(text: str, where: str) -> List[Dict[str, str]]:
         ]
     try:
         root = ET.fromstring(text)
+        if root.tag != "manifest":
+            raise ET.ParseError(f"root element is <{root.tag}>, not <manifest>")
     except ET.ParseError as exc:
         return [
             _finding(
@@ -425,6 +453,8 @@ def _check_bundle(
     expected_commit: str,
     bundle_sha256: str,
     where: str,
+    strict: bool = False,
+    bundle_file_found: Optional[bool] = None,
 ) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     try:
@@ -442,9 +472,14 @@ def _check_bundle(
             )
         ]
 
-    try:
-        code = int(meta.get("versionCode"))
-    except (TypeError, ValueError):
+    raw = meta.get("versionCode")
+    if isinstance(raw, bool):
+        code = None
+    elif isinstance(raw, int):
+        code = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        code = int(raw.strip())
+    else:
         code = None
     on_play = [int(c) for c in play_version_codes]
     if code is None:
@@ -491,18 +526,28 @@ def _check_bundle(
         )
 
     recorded = str(meta.get("sha256") or "").lower()
-    if bundle_sha256:
+    if strict and bundle_file_found is False:
+        out.append(
+            _finding(
+                "HIGH",
+                "bundle_file_missing",
+                where,
+                "There's a stamp but no bundle (.aab) next to it, so there's nothing verified to upload",
+                "Rebuild with the project's android-build script",
+            )
+        )
+    elif bundle_sha256 or strict:
         if not recorded:
             out.append(
                 _finding(
-                    "MEDIUM",
+                    "HIGH" if strict else "MEDIUM",
                     "bundle_sha256_missing",
                     where,
                     "The stamp records no sha256, so the bundle next to it can't be matched to it",
                     "Build with the project's android-build script, which stamps the sha256",
                 )
             )
-        elif recorded != bundle_sha256.lower():
+        elif bundle_sha256 and recorded != bundle_sha256.lower():
             out.append(
                 _finding(
                     "HIGH",
@@ -512,7 +557,23 @@ def _check_bundle(
                     "Rebuild with the project's android-build script",
                 )
             )
+        elif strict and not bundle_sha256:
+            out.append(
+                _finding(
+                    "HIGH",
+                    "bundle_sha256_unchecked",
+                    where,
+                    "The bundle's sha256 wasn't computed, so it can't be matched to the stamp",
+                    "Pass the bundle's sha256 (the CLI computes it from the .aab beside the stamp)",
+                )
+            )
     return out
+
+
+def package_from_build_allowed(source_code: str) -> bool:
+    """A package name from the build script is shown only when the script
+    sets the Android identifier."""
+    return bool(_SETS_PACKAGE.search(_strip_comments(source_code or "")))
 
 
 def audit_android_release(
@@ -527,6 +588,7 @@ def audit_android_release(
     min_target_sdk: int = DEFAULT_MIN_TARGET_SDK,
     bundle_sha256: str = "",
     check_bundle: bool = False,
+    bundle_file_found: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Check a Unity game's Android release inputs. Every argument but the
     project settings is optional: a check runs only when its input is given.
@@ -560,6 +622,8 @@ def audit_android_release(
             expected_commit,
             bundle_sha256,
             "bundle stamp",
+            strict=check_bundle,
+            bundle_file_found=bundle_file_found,
         )
     elif check_bundle:
         findings.append(
@@ -580,11 +644,12 @@ def audit_android_release(
     package = _platform_value(project_settings, "applicationIdentifier")
     if package is None or _TEMPLATE_PACKAGE.search(package):
         named = re.search(
-            r'SetApplicationIdentifier\s*\([^,;]+,\s*"([A-Za-z][\w.]+)"'
+            r'SetApplicationIdentifier\s*\(\s*(?:BuildTargetGroup\.Android|NamedBuildTarget\.Android|\w*android\w*)\s*,\s*"([A-Za-z][\w.]+)"'
             r'|const\s+string\s+\w*Package\w*\s*=\s*"([A-Za-z][\w.]+)"',
             _strip_comments(source_code or ""),
+            re.IGNORECASE,
         )
-        if named:
+        if named and package_from_build_allowed(source_code):
             package = named.group(1) or named.group(2)
     return {
         "package": package,

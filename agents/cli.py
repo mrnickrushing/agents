@@ -3072,15 +3072,20 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
     check_bundle = bool(args.check_bundle or args.bundle)
     stamp_path = args.bundle or inputs["_bundle_path"]
     bundle_meta, bundle_sha = "", ""
+    bundle_found = None
     if check_bundle and stamp_path:
         try:
             with open(stamp_path, encoding="utf-8") as fh:
                 bundle_meta = fh.read()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             bad_input(f"can't read the bundle stamp {stamp_path}: {exc}")
         aab = stamp_path[: -len(".json")] if stamp_path.endswith(".json") else ""
-        if aab and os.path.isfile(aab):
-            bundle_sha = sha256_of(aab)
+        bundle_found = bool(aab) and os.path.isfile(aab)
+        if bundle_found:
+            try:
+                bundle_sha = sha256_of(aab)
+            except OSError as exc:
+                bad_input(f"can't read the bundle {aab}: {exc}")
 
     report = audit_android_release(
         inputs["project_settings"],
@@ -3094,6 +3099,7 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
         min_target_sdk=args.min_target_sdk or DEFAULT_MIN_TARGET_SDK,
         bundle_sha256=bundle_sha,
         check_bundle=check_bundle,
+        bundle_file_found=bundle_found,
     )
     report["bundle"] = stamp_path if check_bundle else None
 
@@ -3102,8 +3108,9 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
     blocking = [
         f for f in report["findings"] if order.get(f["severity"], 9) <= threshold
     ]
+    # One gate for JSON consumers: "ready" follows --fail-on, like the exit code.
     report["fail_on"] = args.fail_on
-    report["passes"] = not blocking
+    report["ready"] = not blocking
 
     if args.json:
         print(json.dumps(report, indent=2))

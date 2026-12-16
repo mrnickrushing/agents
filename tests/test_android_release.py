@@ -100,6 +100,7 @@ def test_build_script_overrides_count():
 
     script = (
         'public const string Package = "com.example.real";\n'
+        "const int TargetApi = 36;\n"
         "PlayerSettings.SetApplicationIdentifier(android, Package);\n"
         "PlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)TargetApi;\n"
     )
@@ -410,3 +411,107 @@ def test_base_agent_keeps_an_instance_prompt():
     assert agent.system_prompt.startswith("custom prompt")
     assert "FIELD NOTES" in agent.system_prompt
     assert "FIELD NOTES" not in MobileDeployAgent.system_prompt
+
+
+# ── Second review round (PR #76) ────────────────────────────────────────────
+
+
+def test_unreadable_or_ios_overrides_leave_the_committed_value_in_force():
+    settings = GOOD_SETTINGS.replace(
+        "AndroidTargetSdkVersion: 36", "AndroidTargetSdkVersion: 33"
+    ).replace("Android: com.example.game", "Android: com.DefaultCompany.thing")
+    code = (
+        "PlayerSettings.Android.targetSdkVersion = ComputeSdk();\n"
+        "PlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)(36 - 3);\n"
+        'PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.iOS, "com.example.ios");\n'
+    )
+    report = audit_android_release(settings, source_code=code)
+    rules = _rules(report)
+    assert {"android_target_sdk_too_low", "android_package_template"} <= rules
+    assert "android_target_sdk_unresolved" in rules
+    assert report["package"] != "com.example.ios"
+
+
+def test_arm64_override_must_really_include_arm64():
+    excluded = "PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7 & ~AndroidArchitecture.ARM64;"
+    no_arm = GOOD_SETTINGS.replace(
+        "AndroidTargetArchitectures: 2", "AndroidTargetArchitectures: 1"
+    )
+    assert "android_no_arm64" in _rules(
+        audit_android_release(no_arm, source_code=excluded)
+    )
+    v7_only = "PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;"
+    assert "android_no_arm64" in _rules(
+        audit_android_release(GOOD_SETTINGS, source_code=v7_only)
+    )
+    both = "PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7 | AndroidArchitecture.ARM64;"
+    assert "android_no_arm64" not in _rules(
+        audit_android_release(no_arm, source_code=both)
+    )
+
+
+def test_version_code_types_and_manifest_edges():
+    for bad in (True, 42.9, "1e1000", None):
+        stamp = json.dumps({"commit": "abc", "versionCode": bad, "sha256": "x"})
+        assert "bundle_version_code_missing" in _rules(
+            audit_android_release(GOOD_SETTINGS, bundle_meta=stamp)
+        ), bad
+    commented = '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><!-- tools:node example --><application/></manifest>'
+    rules = _rules(audit_android_release(GOOD_SETTINGS, android_manifest=commented))
+    assert "android_manifest_tools_namespace" not in rules
+    assert "android_manifest_invalid" in _rules(
+        audit_android_release(GOOD_SETTINGS, android_manifest="<html/>")
+    )
+
+
+def test_strict_bundle_gate_needs_the_file_and_digest():
+    stamp = json.dumps({"commit": "abc", "versionCode": 5, "sha256": "aa"})
+    orphan = audit_android_release(
+        GOOD_SETTINGS, bundle_meta=stamp, check_bundle=True, bundle_file_found=False
+    )
+    assert "bundle_file_missing" in _rules(orphan)
+    undigested = json.dumps({"commit": "abc", "versionCode": 5})
+    report = audit_android_release(
+        GOOD_SETTINGS,
+        bundle_meta=undigested,
+        check_bundle=True,
+        bundle_file_found=True,
+        bundle_sha256="aa",
+    )
+    assert "bundle_sha256_missing" in _rules(report) and report["ready"] is False
+
+
+def test_cli_orphan_stamp_and_single_json_gate(tmp_path):
+    root = _project(tmp_path)
+    stamp = root / "android" / "game.aab.json"
+    orphan = _cli(str(root), "--bundle", str(stamp), "--json")
+    assert orphan.returncode == 1
+    assert "bundle_file_missing" in _rules(json.loads(orphan.stdout))
+
+    (root / "ProjectSettings" / "ProjectSettings.asset").write_text(
+        GOOD_SETTINGS.replace(
+            "androidPredictiveBackSupport: 0", "androidPredictiveBackSupport: 1"
+        )
+    )
+    strict = _cli(str(root), "--fail-on", "MEDIUM", "--json")
+    report = json.loads(strict.stdout)
+    assert strict.returncode == 1 and report["ready"] is False
+    lenient = _cli(str(root), "--json")
+    assert lenient.returncode == 0 and json.loads(lenient.stdout)["ready"] is True
+
+
+def test_multi_declarator_constants_resolve():
+    code = (
+        "public const int AndroidTargetApi = 36, AndroidMinApi = 24;\n"
+        "PlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)AndroidTargetApi;\n"
+    )
+    auto = GOOD_SETTINGS.replace(
+        "AndroidTargetSdkVersion: 36", "AndroidTargetSdkVersion: 0"
+    )
+    assert audit_android_release(auto, source_code=code)["findings"] == []
+    low = code.replace("= 36", "= 34")
+    assert "android_target_sdk_too_low" in _rules(
+        audit_android_release(auto, source_code=low)
+    )
+    second = "const int MinApi = 24, TargetApi = 36;\nPlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)TargetApi;\n"
+    assert audit_android_release(auto, source_code=second)["findings"] == []
