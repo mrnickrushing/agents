@@ -34,6 +34,7 @@ old one.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -55,7 +56,9 @@ def _finding(
     }
 
 
-def _report(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _report(
+    findings: List[Dict[str, Any]], cap: Optional[int] = MAX_PER_RULE
+) -> Dict[str, Any]:
     seen: Set[Tuple[str, int]] = set()
     per_rule: Dict[str, int] = {}
     kept = []
@@ -63,7 +66,7 @@ def _report(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
         findings, key=lambda f: (SEVERITY_ORDER.get(f["severity"], 9), f["line"])
     ):
         key = (f["rule"], f["line"])
-        if key in seen or per_rule.get(f["rule"], 0) >= MAX_PER_RULE:
+        if key in seen or (cap is not None and per_rule.get(f["rule"], 0) >= cap):
             continue
         seen.add(key)
         per_rule[f["rule"]] = per_rule.get(f["rule"], 0) + 1
@@ -93,13 +96,17 @@ def _scan_cs_string(code: str, i: int, out: List[str], keep: bool) -> int:
         verbatim = verbatim or code[i] == "@"
         interpolated = interpolated or code[i] == "$"
         i += 1
-    if code.startswith('"""', i):  # raw string literal (C# 11)
-        j = code.find('"""', i + 3)
-        j = n if j < 0 else j + 3
+    if code.startswith('"""', i):  # raw string literal (C# 11): N >= 3 quotes
+        run = 0
+        while i + run < n and code[i + run] == '"':
+            run += 1
+        closing = '"' * run
+        j = code.find(closing, i + run)
+        j = n if j < 0 else j + run
         out.append(
             code[start:j]
             if keep
-            else code[start:i] + '"' + _blank(code, i + 1, j - 1) + '"'
+            else code[start:i] + '"' + _blank(code, i + 1, max(i + 1, j - 1)) + '"'
         )
         return j
     out.append(code[start : i + 1])  # prefix and opening quote
@@ -262,15 +269,22 @@ def _symbols(py: str) -> List[str]:
     )
 
 
-def _implies(py: str, symbols: Tuple[str, ...]) -> bool:
-    """Whether the condition can only hold when one of `symbols` is defined
-    (so the branch compiles only for that platform)."""
-    names = _symbols(py)
-    if len(names) > 10:
+@functools.lru_cache(maxsize=1024)
+def _never_unless(py: str, symbols: Tuple[str, ...], when: bool = False) -> bool:
+    """Whether the condition is false whenever every one of `symbols` has
+    the value `when`. With when=False: the branch needs one of the symbols
+    (it only compiles for that platform). With when=True and one symbol:
+    the branch never compiles while it is defined (e.g. excludes the
+    Editor)."""
+    names = sorted(set(_symbols(py)) | set(symbols))
+    if len(names) > 12:
         return False
     for values in itertools.product((False, True), repeat=len(names)):
         env = dict(zip(names, values))
-        if any(env.get(s) for s in symbols):
+        if when:
+            if not all(env.get(s, False) for s in symbols):
+                continue
+        elif any(env.get(s) for s in symbols):
             continue
         try:
             if eval(
@@ -282,20 +296,21 @@ def _implies(py: str, symbols: Tuple[str, ...]) -> bool:
     return True
 
 
-def _guards(text: str) -> Dict[int, Tuple[bool, bool]]:
-    """For each line of comment-free C#: whether it compiles only for
-    Android / only for iOS, from the enclosing #if/#elif/#else branches.
-    Unreadable conditions guard nothing."""
+def _guards(text: str) -> Dict[int, str]:
+    """For each line of comment-free C#, the combined condition under which
+    it compiles ("" when unconditional), from the enclosing
+    #if/#elif/#else branches. Unreadable conditions restrict nothing."""
     # Per open #if: the conditions of its branches so far (None when
     # unreadable), and the active branch's effective condition.
     stack: List[Tuple[List[Optional[str]], Optional[str]]] = []
-    result: Dict[int, Tuple[bool, bool]] = {}
+    result: Dict[int, str] = {}
 
     def effective(prior: List[Optional[str]], own: Optional[str]) -> Optional[str]:
         if own is None or any(p is None for p in prior):
             return None
         return " and ".join([f"not ({p})" for p in prior] + [f"({own})"])
 
+    combined = ""
     for number, line in enumerate(text.splitlines(), 1):
         m = re.match(r"\s*#\s*(if|elif|else|endif)\b(.*)", line)
         if m:
@@ -312,15 +327,24 @@ def _guards(text: str) -> Dict[int, Tuple[bool, bool]]:
                 stack[-1] = (prior, effective(prior, "True"))
             elif kind == "endif" and stack:
                 stack.pop()
-        # Nested branches combine: `#if (UNITY_IOS || UNITY_ANDROID)` around
-        # `#if UNITY_ANDROID ... #else` makes the else iOS-only. An unreadable
-        # level restricts nothing.
-        known = [c for _, c in stack if c is not None]
-        combined = " and ".join(f"({c})" for c in known) if known else ""
-        android = bool(combined) and _implies(combined, ANDROID_SYMBOLS)
-        ios = bool(combined) and _implies(combined, IOS_SYMBOLS)
-        result[number] = (android, ios)
+            # Nested branches combine: `#if (UNITY_IOS || UNITY_ANDROID)`
+            # around `#if UNITY_ANDROID ... #else` makes the else iOS-only.
+            known = [c for _, c in stack if c is not None]
+            combined = " and ".join(f"({c})" for c in known)
+        result[number] = combined
     return result
+
+
+def _platform_only(cond: str, symbols: Tuple[str, ...]) -> bool:
+    return bool(cond) and _never_unless(cond, symbols, False)
+
+
+def _excludes_editor(cond: str) -> bool:
+    return bool(cond) and _never_unless(cond, ("UNITY_EDITOR",), True)
+
+
+def _editor_only(cond: str) -> bool:
+    return bool(cond) and _never_unless(cond, ("UNITY_EDITOR",), False)
 
 
 # ── Unity C# ───────────────────────────────────────────────────────────────
@@ -352,7 +376,10 @@ _EVENTISH = re.compile(
 
 
 def review_unity_csharp(
-    code: str, path: str = "", has_link_xml: bool = False
+    code: str,
+    path: str = "",
+    has_link_xml: bool = False,
+    cap: Optional[int] = MAX_PER_RULE,
 ) -> Dict[str, Any]:
     """Unity C# checks (see the module docstring). `path` lets Editor-only
     scripts skip the player-only checks; `has_link_xml` says the project
@@ -373,7 +400,20 @@ def review_unity_csharp(
         guards = _guards(text)
         for m in _ANDROID_API.finditer(text):
             line = _line_of(text, m.start())
-            if not guards.get(line, (False, False))[0]:
+            cond = guards.get(line, "")
+            if _platform_only(cond, ANDROID_SYMBOLS) and not _excludes_editor(cond):
+                findings.append(
+                    _finding(
+                        "MEDIUM",
+                        "unity_android_api_in_editor",
+                        line,
+                        "This Android call is guarded for Android but not excluded from the Editor; with the build target set to Android, the Editor compiles it and it throws there",
+                        "Use `#if UNITY_ANDROID && !UNITY_EDITOR`",
+                        _line_text(code, line),
+                    )
+                )
+                continue
+            if not _platform_only(cond, ANDROID_SYMBOLS):
                 call = " ".join(m.group(0).split())
                 findings.append(
                     _finding(
@@ -389,7 +429,20 @@ def review_unity_csharp(
             if not with_strings[m.end() - 1 :].startswith('"__Internal"'):
                 continue
             line = _line_of(text, m.start())
-            if not guards.get(line, (False, False))[1]:
+            cond = guards.get(line, "")
+            if _platform_only(cond, IOS_SYMBOLS) and not _excludes_editor(cond):
+                findings.append(
+                    _finding(
+                        "MEDIUM",
+                        "unity_ios_import_in_editor",
+                        line,
+                        "This __Internal import is guarded for iOS but not excluded from the Editor; with the build target set to iOS, calling it in the Editor throws EntryPointNotFoundException",
+                        "Use `#if UNITY_IOS && !UNITY_EDITOR`",
+                        _line_text(code, line),
+                    )
+                )
+                continue
+            if not _platform_only(cond, IOS_SYMBOLS):
                 findings.append(
                     _finding(
                         "HIGH",
@@ -412,6 +465,7 @@ def review_unity_csharp(
             re.findall(r"\bevent\s+[\w<>,.\s?]+?\s+(\w+)\s*[;={]", text)
         )
         spans = _class_spans(text)
+        event_guards = _guards(text)
         for m in re.finditer(r"(?<![\w.])([A-Za-z_][\w.]*)\s*\+=\s*([^;]+);", text):
             target, handler = m.group(1), m.group(2).strip()
             line = _line_of(text, m.start())
@@ -444,7 +498,15 @@ def review_unity_csharp(
             unsub = re.compile(
                 rf"(?<![\w.]){re.escape(target)}\s*-=\s*{re.escape(handler)}\s*;"
             )
-            if not unsub.search(body):
+            sub_editor_only = _editor_only(event_guards.get(line, ""))
+            removed = any(
+                sub_editor_only
+                or not _editor_only(
+                    event_guards.get(_line_of(text, start + u.start()), "")
+                )
+                for u in unsub.finditer(body)
+            )
+            if not removed:
                 findings.append(
                     _finding(
                         "MEDIUM",
@@ -581,7 +643,7 @@ def review_unity_csharp(
                 _line_text(code, line),
             )
         )
-    return _report(findings)
+    return _report(findings, cap)
 
 
 # ── Godot GDScript ─────────────────────────────────────────────────────────
@@ -593,12 +655,12 @@ _GODOT3_IN_4 = (
         "Replace with `await signal` / `await get_tree().process_frame`",
     ),
     (
-        r"^\s*export\s*(?:\(|var\b)",
+        r"^[ \t]*export\s*(?:\(|var\b)",
         "`export var` is Godot 3; Godot 4 uses `@export var`",
         "Use `@export var name: Type`",
     ),
     (
-        r"^\s*onready\s+var\b",
+        r"^[ \t]*onready\s+var\b",
         "`onready var` is Godot 3; Godot 4 uses `@onready var`",
         "Use `@onready var`",
     ),
@@ -714,7 +776,9 @@ def _gd_functions(text: str) -> List[Tuple[str, int, int]]:
     return funcs
 
 
-def review_gdscript(code: str, godot_major: Optional[int] = None) -> Dict[str, Any]:
+def review_gdscript(
+    code: str, godot_major: Optional[int] = None, cap: Optional[int] = MAX_PER_RULE
+) -> Dict[str, Any]:
     """GDScript checks; pass the project's Godot major version (see
     godot_major_version) to enable the Godot 3 → 4 syntax checks."""
     findings: List[Dict[str, Any]] = []
@@ -766,4 +830,4 @@ def review_gdscript(code: str, godot_major: Optional[int] = None) -> Dict[str, A
                     _line_text(code, line),
                 )
             )
-    return _report(findings)
+    return _report(findings, cap)

@@ -409,3 +409,92 @@ def test_nested_guards_combine():
         #endif
         """)
     assert review_unity_csharp(code)["findings"] == []
+
+
+# ── Review round 2 (game code) ─────────────────────────────────────────────
+
+
+def test_android_guard_must_exclude_the_editor():
+    code = cs(
+        '#if UNITY_ANDROID\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    assert _rules(review_unity_csharp(code)) == ["unity_android_api_in_editor"]
+    ios = cs(
+        '#if UNITY_IOS\n[System.Runtime.InteropServices.DllImport("__Internal")] static extern void S();\n#endif'
+    )
+    assert _rules(review_unity_csharp(ios)) == ["unity_ios_import_in_editor"]
+
+
+def test_guard_evaluation_is_cached_and_fast():
+    import time
+
+    lines = "\n".join(f"void M{i}() {{}}" for i in range(400))
+    code = cs(
+        "#if (UNITY_IOS || UNITY_ANDROID) && !UNITY_EDITOR\n" + lines + "\n#endif"
+    )
+    started = time.time()
+    review_unity_csharp(code)
+    assert time.time() - started < 1.0
+
+
+def test_editor_only_unsubscribe_does_not_count():
+    code = cs("""
+        void OnEnable() { Bus.OnTick += Beat; }
+        #if UNITY_EDITOR
+        void OnDisable() { Bus.OnTick -= Beat; }
+        #endif
+        void Beat() {}
+        """)
+    assert "unity_event_not_unsubscribed" in _rules(review_unity_csharp(code))
+
+
+def test_raw_strings_with_more_quotes():
+    code = cs('void Update() { var s = """"text with """ inside""""; }')
+    assert "unity_per_frame_lookup" not in _rules(review_unity_csharp(code))
+    code2 = cs(
+        'void Update() { var s = """"GetComponent<Renderer>() """ x""""; var r = GetComponent<Light>(); }'
+    )
+    assert _rules(review_unity_csharp(code2)).count("unity_per_frame_lookup") == 1
+
+
+def test_cap_and_godot_anchors():
+    many = cs(
+        "void Update() {\n"
+        + "\n".join("var r = GetComponent<Renderer>();" for _ in range(30))
+        + "\n}"
+    )
+    assert len(review_unity_csharp(many)["findings"]) == 25
+    assert len(review_unity_csharp(many, cap=None)["findings"]) == 30
+    gd = "extends Node\n\nexport var speed = 3\n\nonready var label = $Label\n"
+    lines = {f["line"] for f in review_gdscript(gd, 4)["findings"]}
+    assert lines == {3, 5}
+
+
+def test_pr_review_reads_the_reviewed_revision(tmp_path):
+    import subprocess as sp
+
+    from agents.pr_review import run_review
+
+    def git(*args):
+        sp.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    (tmp_path / "Assets").mkdir()
+    f = tmp_path / "Assets" / "Hud.cs"
+    f.write_text(cs("void A() {}"))
+    git("add", ".")
+    git("commit", "-qm", "base")
+    f.write_text(cs('void A() {}\nvoid B() { var c = new AndroidJavaObject("x"); }'))
+    git("commit", "-qam", "add android call")
+    head = sp.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    git("checkout", "-q", "HEAD~1")  # the working tree is on the old revision
+    result = run_review(str(tmp_path), base="HEAD", head=head, use_graph=False)
+    assert any(
+        "AndroidJavaObject" in (x.get("title") or "") for x in result["findings"]
+    )

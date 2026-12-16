@@ -403,7 +403,12 @@ class ReviewContext:
     config: ReviewConfig
     graph: Any = None  # CodebaseGraph | None
     pull_request: Dict[str, Any] = field(default_factory=dict)
+    #: The revision the diff's new side is (when the diff came from git), so
+    #: checks that need whole files read them as of that revision rather than
+    #: from a working tree that may be on another branch.
+    head_ref: str = ""
     _file_cache: Dict[str, Optional[str]] = field(default_factory=dict, repr=False)
+    _head_cache: Dict[str, Optional[str]] = field(default_factory=dict, repr=False)
 
     def read_file(self, relative_path: str) -> Optional[str]:
         """Read a file from the working tree, cached; ``None`` when unavailable."""
@@ -421,6 +426,33 @@ class ReviewContext:
         except OSError as exc:
             logger.debug("Could not read %s: %s", relative_path, exc)
         self._file_cache[relative_path] = content
+        return content
+
+    def read_at_head(self, relative_path: str) -> Optional[str]:
+        """A file as of the reviewed revision (``head_ref``), falling back to
+        the working tree when the diff didn't come from git."""
+        if not self.head_ref:
+            return self.read_file(relative_path)
+        if relative_path in self._head_cache:
+            return self._head_cache[relative_path]
+        content: Optional[str] = None
+        try:
+            done = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    self.repo_path,
+                    "show",
+                    f"{self.head_ref}:{relative_path}",
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            if done.returncode == 0 and len(done.stdout) <= _MAX_FILE_BYTES:
+                content = done.stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("git show %s:%s failed: %s", self.head_ref, relative_path, exc)
+        self._head_cache[relative_path] = content
         return content
 
     def config_for(self, path: str) -> ReviewConfig:
@@ -1680,7 +1712,7 @@ def _nearest_in_repo(context: ReviewContext, path: str, name: str) -> str:
     """The closest `name` at or above `path`'s folder in the repository."""
     folder = os.path.dirname(path)
     while True:
-        text = context.read_file(os.path.join(folder, name) if folder else name)
+        text = context.read_at_head(os.path.join(folder, name) if folder else name)
         if text is not None:
             return text
         if not folder:
@@ -1718,7 +1750,7 @@ def review_game_code(context: ReviewContext) -> List[ReviewFinding]:
             continue
         # The whole changed file, so line numbers are the file's own and
         # match the diff's changed lines. Without it, skip rather than guess.
-        source = context.read_file(file_diff.path)
+        source = context.read_at_head(file_diff.path)
         if not source or not source.strip():
             continue
         raws: List[Dict[str, Any]] = []
@@ -1734,10 +1766,14 @@ def review_game_code(context: ReviewContext) -> List[ReviewFinding]:
                         os.path.join(context.repo_path, "Assets")
                     )
                 )
-                raws = review_unity_csharp(source, file_diff.path, has_link)["findings"]
+                raws = review_unity_csharp(source, file_diff.path, has_link, cap=None)[
+                    "findings"
+                ]
             elif ext == ".gd":
                 project = _nearest_in_repo(context, file_diff.path, "project.godot")
-                raws = review_gdscript(source, godot_major_version(project))["findings"]
+                raws = review_gdscript(source, godot_major_version(project), cap=None)[
+                    "findings"
+                ]
             else:
                 # Roblox rules only for Roblox code: plain Lua (a queue's
                 # :Remove(), a love2d game) isn't a Roblox Instance.
@@ -2451,8 +2487,10 @@ def run_review(
     repo_path = os.path.realpath(os.path.expanduser(repo_path))
     pull_request = pull_request or {}
 
+    head_ref = ""
     if diff is None:
         diff = diff_from_git(repo_path, base or "HEAD~1", head)
+        head_ref = head
 
     config = config or load_review_config(repo_path, overrides=overrides)
     files = parse_unified_diff(diff)
@@ -2479,6 +2517,7 @@ def run_review(
         config=config,
         graph=graph,
         pull_request=pull_request,
+        head_ref=head_ref,
     )
 
     raw_findings: List[ReviewFinding] = []
