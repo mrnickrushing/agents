@@ -680,3 +680,28 @@ def test_signer_order_does_not_matter(tmp_path):
                 z.writestr(f"META-INF/{signer}.SF", sf)
                 z.writestr(f"META-INF/{signer}.RSA", sign(sf))
         assert audit_aab(str(path))["signed"], order
+
+
+def test_bundle_config_required_and_odd_zips(tmp_path, monkeypatch):
+    write_aab(tmp_path / "ok.aab")
+    with (
+        zipfile.ZipFile(tmp_path / "ok.aab") as a,
+        zipfile.ZipFile(tmp_path / "nocfg.aab", "w") as b,
+    ):
+        for item in a.infolist():
+            if item.filename != "BundleConfig.pb":
+                b.writestr(item.filename, a.read(item.filename))
+    assert "aab_no_bundle_config" in _rules(audit_aab(str(tmp_path / "nocfg.aab")))
+
+    real_read = zipfile.ZipFile.read
+
+    for error in (RuntimeError("encrypted"), NotImplementedError("compression")):
+
+        def read(self, name, pwd=None, _e=error):
+            if name == "base/manifest/AndroidManifest.xml":
+                raise _e
+            return real_read(self, name, pwd)
+
+        monkeypatch.setattr(zipfile.ZipFile, "read", read)
+        assert "aab_manifest_unreadable" in _rules(audit_aab(str(tmp_path / "ok.aab")))
+    monkeypatch.setattr(zipfile.ZipFile, "read", real_read)

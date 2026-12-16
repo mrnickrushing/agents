@@ -20,6 +20,7 @@ import os
 import plistlib
 import re
 import zipfile
+import zlib
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from agents.android_release import (
@@ -29,6 +30,16 @@ from agents.android_release import (
 )
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+# What reading a damaged, encrypted or oddly compressed zip entry can raise.
+READ_ERRORS = (
+    zipfile.BadZipFile,
+    OSError,
+    EOFError,
+    RuntimeError,  # encrypted entry
+    NotImplementedError,  # unsupported compression method
+    zlib.error,
+)
 
 # The bundle's zip sizes aren't Play's download sizes (Play generates the
 # split APKs and states the limits in Console), so size is a heads-up only.
@@ -282,7 +293,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
         return False, "no META-INF/MANIFEST.MF", False
     try:
         mf_bytes = z.read("META-INF/MANIFEST.MF")
-    except (zipfile.BadZipFile, OSError, EOFError) as exc:
+    except READ_ERRORS as exc:
         return False, f"MANIFEST.MF unreadable ({exc})", False
     mf_sections = {}
     for raw in _raw_sections(mf_bytes)[1:]:
@@ -307,7 +318,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
             continue
         try:
             sf_bytes, block = z.read(sf), z.read(name)
-        except (zipfile.BadZipFile, OSError, EOFError):
+        except READ_ERRORS:
             continue
         sf_text = (
             sf_bytes.decode("utf-8", "replace").replace("\r\n ", "").replace("\n ", "")
@@ -368,7 +379,7 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
         try:
             with z.open(item) as fh:
                 actual = _b64digest(algo, iter(lambda: fh.read(1 << 20), b""))
-        except (zipfile.BadZipFile, OSError, EOFError) as exc:
+        except READ_ERRORS as exc:
             return False, f"{name} unreadable ({exc})", block_checked
         if actual != value:
             return (
@@ -391,7 +402,7 @@ def audit_aab(
     info: Dict[str, Any] = {"kind": "aab"}
     try:
         z = zipfile.ZipFile(path)
-    except (OSError, zipfile.BadZipFile) as exc:
+    except READ_ERRORS as exc:
         return _report(
             [
                 _finding(
@@ -406,6 +417,13 @@ def audit_aab(
         )
     with z:
         names = z.namelist()
+        if (
+            "BundleConfig.pb" not in names
+            and "base/manifest/AndroidManifest.xml" in names
+        ):
+            missing_config = True
+        else:
+            missing_config = False
         if "base/manifest/AndroidManifest.xml" not in names:
             return _report(
                 [
@@ -421,7 +439,7 @@ def audit_aab(
             )
         try:
             manifest = parse_proto_manifest(z.read("base/manifest/AndroidManifest.xml"))
-        except (ValueError, zipfile.BadZipFile, OSError, EOFError) as exc:
+        except (ValueError,) + READ_ERRORS as exc:
             return _report(
                 [
                     _finding(
@@ -605,6 +623,16 @@ def audit_aab(
                 "Sign with the upload key (the build script's keystore settings)",
             )
         )
+    if missing_config:
+        findings.append(
+            _finding(
+                "HIGH",
+                "aab_no_bundle_config",
+                where,
+                "The bundle has no BundleConfig.pb; bundletool and Play reject it as an App Bundle",
+                "Build the .aab with Unity, Gradle or bundletool, not by zipping files",
+            )
+        )
     if signed and not block_checked:
         findings.append(
             _finding(
@@ -686,7 +714,7 @@ def audit_ios_build(
     info: Dict[str, Any] = {"kind": "ios"}
     try:
         z = zipfile.ZipFile(path)
-    except (OSError, zipfile.BadZipFile) as exc:
+    except READ_ERRORS as exc:
         return _report(
             [
                 _finding(
@@ -707,14 +735,14 @@ def audit_ios_build(
             if n.endswith(".xcodeproj/project.pbxproj"):
                 try:
                     pbx += z.read(n).decode("utf-8", "replace")
-                except (zipfile.BadZipFile, OSError, EOFError) as exc:
+                except READ_ERRORS as exc:
                     corrupt.append(f"{n} ({exc})")
         entitlements = ""
         for n in names:
             if n.endswith(("archived-expanded-entitlements.xcent", ".entitlements")):
                 try:
                     entitlements += z.read(n).decode("utf-8", "replace")
-                except (KeyError, zipfile.BadZipFile, OSError, EOFError) as exc:
+                except (KeyError,) + READ_ERRORS as exc:
                     corrupt.append(f"{n} ({exc})")
     if plist is None:
         return _report(
@@ -1078,7 +1106,7 @@ def audit_artifact(path: str, **expected: Any) -> Dict[str, Any]:
     try:
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
-    except (OSError, zipfile.BadZipFile):
+    except READ_ERRORS:
         names = set()
     if "base/manifest/AndroidManifest.xml" in names or path.endswith(".aab"):
         keys = (

@@ -158,6 +158,7 @@ def write_aab(
     import hashlib
 
     files = {
+        "BundleConfig.pb": b"\n\x05\n\x031.0",
         "base/manifest/AndroidManifest.xml": manifest_bytes or manifest(),
         "base/dex/classes.dex": payload,
     }
