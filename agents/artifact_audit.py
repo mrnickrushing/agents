@@ -281,6 +281,23 @@ def _block_signs(block: bytes, sf: bytes) -> Optional[bool]:
     return done.returncode == 0
 
 
+def bundle_config_problem(data: bytes) -> str:
+    """Why BundleConfig.pb isn't a usable bundle config, or "" when it is:
+    it must parse as protobuf and name the bundletool version that built it
+    (Bundletool.version: field 1, then field 2)."""
+    try:
+        top = _fields(data)
+        tool = [v for f, w, v in top if f == 1 and w == 2]
+        if not tool:
+            return "it names no bundletool version"
+        version = [v for f, w, v in _fields(tool[0]) if f == 2 and w == 2]
+        if not version or not re.fullmatch(rb"\d+\.\d+(\.\d+)?\S*", version[0]):
+            return "its bundletool version is missing or malformed"
+    except ValueError as exc:
+        return f"it doesn't parse ({exc})"
+    return ""
+
+
 def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, bool]:
     """Whether the JAR signature holds, like `jarsigner -verify` minus the
     certificate chain: a signer X whose non-empty X.RSA/.EC/.DSA block signs
@@ -417,13 +434,14 @@ def audit_aab(
         )
     with z:
         names = z.namelist()
-        if (
-            "BundleConfig.pb" not in names
-            and "base/manifest/AndroidManifest.xml" in names
-        ):
-            missing_config = True
+        config_problem = ""
+        if "BundleConfig.pb" not in names:
+            config_problem = "it is missing"
         else:
-            missing_config = False
+            try:
+                config_problem = bundle_config_problem(z.read("BundleConfig.pb"))
+            except READ_ERRORS as exc:
+                config_problem = f"it can't be read ({exc})"
         if "base/manifest/AndroidManifest.xml" not in names:
             return _report(
                 [
@@ -623,13 +641,13 @@ def audit_aab(
                 "Sign with the upload key (the build script's keystore settings)",
             )
         )
-    if missing_config:
+    if config_problem:
         findings.append(
             _finding(
                 "HIGH",
                 "aab_no_bundle_config",
                 where,
-                "The bundle has no BundleConfig.pb; bundletool and Play reject it as an App Bundle",
+                f"The bundle's BundleConfig.pb is unusable: {config_problem}; bundletool and Play reject the bundle",
                 "Build the .aab with Unity, Gradle or bundletool, not by zipping files",
             )
         )

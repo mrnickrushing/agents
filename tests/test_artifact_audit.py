@@ -705,3 +705,26 @@ def test_bundle_config_required_and_odd_zips(tmp_path, monkeypatch):
         monkeypatch.setattr(zipfile.ZipFile, "read", read)
         assert "aab_manifest_unreadable" in _rules(audit_aab(str(tmp_path / "ok.aab")))
     monkeypatch.setattr(zipfile.ZipFile, "read", real_read)
+
+
+def test_bundle_config_must_parse(tmp_path):
+    from agents.artifact_audit import bundle_config_problem
+    from tests.aab_fixture import _field as f
+
+    assert bundle_config_problem(f(1, f(2, b"1.18.3"))) == ""
+    assert bundle_config_problem(b"\xff\xff\xff") != ""
+    assert bundle_config_problem(f(3, b"x")) != ""
+    assert bundle_config_problem(f(1, f(2, b"latest"))) != ""
+
+    write_aab(tmp_path / "ok.aab")
+    with (
+        zipfile.ZipFile(tmp_path / "ok.aab") as a,
+        zipfile.ZipFile(tmp_path / "bad.aab", "w") as b,
+    ):
+        for item in a.infolist():
+            data = a.read(item.filename)
+            b.writestr(
+                item.filename,
+                b"\xff\xff\xff" if item.filename == "BundleConfig.pb" else data,
+            )
+    assert "aab_no_bundle_config" in _rules(audit_aab(str(tmp_path / "bad.aab")))
