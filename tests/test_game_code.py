@@ -558,3 +558,25 @@ def test_round4_cases():
         '#if UNITY_ANDROID + 1\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
     )
     assert review_unity_csharp(odd)["findings"] == []  # unreadable: no verdict
+
+
+def test_preprocessor_grammar():
+    from agents.game_code import _cond
+
+    def env_eval(expr, **env):
+        return eval(_cond(expr), {"__builtins__": {}}, env)
+
+    assert env_eval("UNITY_ANDROID == true == false", UNITY_ANDROID=False) is True
+    assert env_eval("UNITY_ANDROID == true == false", UNITY_ANDROID=True) is False
+    assert env_eval(
+        "UNITY_ANDROID && true == !UNITY_EDITOR", UNITY_ANDROID=True, UNITY_EDITOR=False
+    )
+    assert _cond("A + 1") is None and _cond("(A") is None and _cond("") is None
+    chained = cs(
+        '#if UNITY_ANDROID == true == false\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    assert "unity_android_api_unguarded" in _rules(review_unity_csharp(chained))
+    mixed = cs(
+        '#if UNITY_ANDROID && true == !UNITY_EDITOR\nvoid A() { var c = new AndroidJavaObject("x"); }\n#endif'
+    )
+    assert review_unity_csharp(mixed)["findings"] == []

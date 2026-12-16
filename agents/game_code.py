@@ -248,25 +248,85 @@ ANDROID_SYMBOLS = ("UNITY_ANDROID",)
 IOS_SYMBOLS = ("UNITY_IOS", "UNITY_IPHONE")
 
 
+_PP_TOKEN = re.compile(r"\s*(\|\||&&|==|!=|!|\(|\)|[A-Za-z_]\w*)")
+
+
 def _cond(expr: str) -> Optional[str]:
-    """A #if expression as a Python boolean expression over symbol names,
-    or None when it has tokens this evaluator doesn't handle."""
-    e = expr.strip()
-    if not e:
+    """A #if expression parsed with C#'s preprocessor grammar
+    (|| < && < ==/!= (left-assoc) < ! < primary) and emitted as a fully
+    parenthesized Python boolean expression over symbol names, or None when
+    it isn't a valid preprocessor expression."""
+    text = expr.strip()
+    tokens: List[str] = []
+    pos = 0
+    while pos < len(text):
+        m = _PP_TOKEN.match(text, pos)
+        if not m or m.end() == pos:
+            if text[pos:].strip():
+                return None
+            break
+        tokens.append(m.group(1))
+        pos = m.end()
+    if not tokens:
         return None
-    # Comparisons with literals (`X == true`, `(X) != false`, `true == X`)
-    # evaluate as Python comparisons of booleans.
-    if re.search(r"[^\w\s!&|()=]", e) or re.search(r"(?<![&|])[&|](?![&|])", e):
+    at = [0]
+
+    def peek() -> str:
+        return tokens[at[0]] if at[0] < len(tokens) else ""
+
+    def take() -> str:
+        token = peek()
+        at[0] += 1
+        return token
+
+    def primary() -> str:
+        token = take()
+        if token == "(":
+            inner = or_expr()
+            if take() != ")":
+                raise ValueError("unbalanced")
+            return f"({inner})"
+        if token == "true":
+            return "True"
+        if token == "false":
+            return "False"
+        if re.fullmatch(r"[A-Za-z_]\w*", token or ""):
+            return token
+        raise ValueError(f"unexpected {token!r}")
+
+    def unary() -> str:
+        if peek() == "!":
+            take()
+            return f"(not {unary()})"
+        return primary()
+
+    def equality() -> str:
+        left = unary()
+        while peek() in ("==", "!="):
+            op = take()
+            right = unary()
+            left = f"(({left}) {op} ({right}))"
+        return left
+
+    def and_expr() -> str:
+        left = equality()
+        while peek() == "&&":
+            take()
+            left = f"({left} and {equality()})"
+        return left
+
+    def or_expr() -> str:
+        left = and_expr()
+        while peek() == "||":
+            take()
+            left = f"({left} or {and_expr()})"
+        return left
+
+    try:
+        result = or_expr()
+    except ValueError:
         return None
-    if re.search(r"(?<![=!])=(?!=)|===", e):
-        return None
-    e = e.replace("!=", " __NE__ ").replace("==", " __EQ__ ")
-    e = e.replace("&&", " and ").replace("||", " or ")
-    e = re.sub(r"!", " not ", e)
-    e = e.replace("__NE__", "!=").replace("__EQ__", "==")
-    e = re.sub(r"\btrue\b", "True", e)
-    e = re.sub(r"\bfalse\b", "False", e)
-    return e
+    return result if at[0] == len(tokens) else None
 
 
 def _symbols(py: str) -> List[str]:
