@@ -22,6 +22,14 @@ def _rules(report):
     return {f["rule"] for f in report["findings"]}
 
 
+def _real(report):
+    """Findings, minus the note that the signature block couldn't be
+    cryptographically checked (no openssl on this machine)."""
+    return [
+        f for f in report["findings"] if f["rule"] != "aab_signature_block_unchecked"
+    ]
+
+
 def test_proto_manifest_round_trip():
     parsed = parse_proto_manifest(manifest(package="com.x.y", version_code=7))
     assert parsed["name"] == "manifest"
@@ -38,7 +46,7 @@ def test_clean_bundle(tmp_path):
         expected_version_code=12,
         play_version_codes=[11],
     )
-    assert report["findings"] == [] and report["ready"]
+    assert _real(report) == [] and report["ready"]
     assert report["abis"] == ["arm64-v8a"] and report["signed"]
 
 
@@ -311,7 +319,7 @@ def test_malformed_inputs_do_not_crash(tmp_path):
 
 def test_64bit_counterparts(tmp_path):
     write_aab(tmp_path / "x64.aab", abis=("x86_64",))
-    assert audit_aab(str(tmp_path / "x64.aab"))["findings"] == []
+    assert _real(audit_aab(str(tmp_path / "x64.aab"))) == []
     write_aab(tmp_path / "mixed.aab", abis=("arm64-v8a", "x86"))
     assert "aab_missing_64bit" in _rules(audit_aab(str(tmp_path / "mixed.aab")))
 
@@ -629,3 +637,46 @@ def test_no_temp_dir_does_not_crash(tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "TemporaryDirectory", boom)
     report = audit_aab(str(tmp_path / "ok.aab"))
     assert report["signed"] and "aab_signature_block_unchecked" in _rules(report)
+
+
+def test_signer_order_does_not_matter(tmp_path):
+    import base64
+    import hashlib
+
+    from tests.aab_fixture import sign
+
+    files = {
+        "base/manifest/AndroidManifest.xml": manifest(),
+        "base/lib/arm64-v8a/libmain.so": b"so",
+    }
+    mf = b"Manifest-Version: 1.0\r\n\r\n"
+    for name, data in files.items():
+        mf += (
+            b"Name: "
+            + name.encode()
+            + b"\r\nSHA-256-Digest: "
+            + base64.b64encode(hashlib.sha256(data).digest())
+            + b"\r\n\r\n"
+        )
+    full = (
+        b"Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: "
+        + base64.b64encode(hashlib.sha256(mf).digest())
+        + b"\r\n"
+    )
+    first = mf.split(b"\r\n\r\n")[1] + b"\r\n\r\n"
+    partial = (
+        b"Signature-Version: 1.0\r\n\r\nName: base/manifest/AndroidManifest.xml\r\nSHA-256-Digest: "
+        + base64.b64encode(hashlib.sha256(first).digest())
+        + b"\r\n\r\n"
+    )
+    for order in (("A", "B"), ("B", "A")):
+        path = tmp_path / f"{''.join(order)}.aab"
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+            z.writestr("META-INF/MANIFEST.MF", mf)
+            for signer in order:
+                sf = full if signer == "A" else partial
+                z.writestr(f"META-INF/{signer}.SF", sf)
+                z.writestr(f"META-INF/{signer}.RSA", sign(sf))
+        assert audit_aab(str(path))["signed"], order

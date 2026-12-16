@@ -292,8 +292,10 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
             mf_sections[m.group(1)] = raw
 
     problem = "no signer whose .SF matches MANIFEST.MF"
-    signer_ok, block_checked = False, False
-    covered: Optional[set] = None  # None: the whole manifest is signed
+    # Every verified signer, with what it covers (None: the whole manifest).
+    # An entry is signed when at least one verified signer covers it, so the
+    # order of signers in the zip doesn't matter.
+    signers: List[Tuple[Optional[set], bool]] = []
     for name in names:
         m = re.match(r"META-INF/([^/]+)\.(RSA|EC|DSA)$", name, re.IGNORECASE)
         if not m or info[name].file_size == 0:
@@ -340,11 +342,10 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
         if signs is False:
             problem = f"{name} doesn't sign {sf}"
             continue
-        signer_ok, block_checked = True, signs is True
-        covered = None if whole else section_names
-        break
-    if not signer_ok:
+        signers.append((None if whole else section_names, signs is True))
+    if not signers:
         return False, problem, False
+    block_checked = all(checked for _, checked in signers)
 
     listed: Dict[str, Tuple[str, str]] = {}
     for section in _manifest_sections(mf_bytes.decode("utf-8", "replace"))[1:]:
@@ -359,7 +360,9 @@ def _signature_status(z: zipfile.ZipFile, names: List[str]) -> Tuple[bool, str, 
     for name, item in info.items():
         if name.endswith("/") or name.upper().startswith("META-INF/"):
             continue
-        if name not in listed or (covered is not None and name not in covered):
+        if name not in listed or not any(
+            cov is None or name in cov for cov, _ in signers
+        ):
             return False, f"{name} isn't covered by the signature", block_checked
         algo, value = listed[name]
         try:
