@@ -2,9 +2,31 @@
 
 **AI agents for solo full-stack operators with OpenAI & Anthropic (Claude) support.**
 
-Twenty-seven specialized agents (128 tools total) that understand React/Node/Express, FastAPI, React Native/Expo, Unity and Godot games, Google Play and App Store Connect, Stripe, Railway, Roblox/Luau, infrastructure, compliance, supply-chain risk, and security hardening. Dual-provider support, Claude-powered UI generation, and a no-API-key CLI expose the deterministic checks directly.
+Twenty-seven specialized agents (130 tools total) that understand React/Node/Express, FastAPI, React Native/Expo, Unity and Godot games, Google Play and App Store Connect, Stripe, Railway, Roblox/Luau, infrastructure, compliance, supply-chain risk, and security hardening. Dual-provider support, Claude-powered UI generation, and a no-API-key CLI expose the deterministic checks directly.
 
 Built for the workflow at [Rushing Technologies](https://rushingtechnologies.com) — one person, every layer, real software that ships.
+
+## 🆕 Version 2.18.0 — what actually ships
+
+**`agents artifact-audit <file>`** reads the built artifact, not the source:
+
+- **Android App Bundle**: decodes the merged manifest (aapt2 protobuf, no
+  tools needed) and checks package, versionCode (against the stamp and Play),
+  target API, debuggable, cleartext traffic, components missing
+  `android:exported` (including ones a library added), sensitive permissions a
+  library merged in, ARM64 native code, the upload signature, and the base
+  module against Play's 200 MB limit.
+- **iOS .ipa or zipped Xcode export**: bundle id (build-setting placeholders
+  resolved from the app target), version and build, export compliance, empty
+  permission strings, the AdMob app id when the SDK is present, and a
+  development push entitlement in a store build.
+
+`agents android-audit --check-bundle` now runs the bundle checks too.
+MobileDeployAgent gains `audit_built_artifact` and `audit_expo_updates`
+(runtimeVersion policy, updates.url, and channels per EAS profile after
+`extends` — a test profile sharing production's channel is flagged), and
+`agents scan` runs the Expo check on any `app.json`. The EAS review reads the
+effective production profile, so settings inherited through `extends` count.
 
 ## 🆕 Version 2.17.0 — Android release audits and field notes
 

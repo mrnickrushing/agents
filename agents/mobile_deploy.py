@@ -20,6 +20,11 @@ import re
 from typing import Any, Callable, Dict, List
 
 from agents.android_release import DEFAULT_MIN_TARGET_SDK, audit_android_release
+from agents.artifact_audit import (
+    audit_artifact,
+    audit_expo_updates,
+    resolve_eas_profile,
+)
 from agents.base import BaseAgent
 
 
@@ -192,6 +197,52 @@ When reviewing configs, always call out the exact key/line that's wrong and the 
                     "required": ["project_settings"],
                 },
             },
+            {
+                "name": "audit_built_artifact",
+                "description": "Inspect a built artifact before upload: an Android App Bundle (merged manifest: package, versionCode, target API, debuggable, exported components, permissions libraries added, ARM64, signature, base-module size) or an iOS .ipa / zipped Xcode export (bundle id, version, build, export compliance, empty usage strings, AdMob app id, push entitlement).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Path to the .aab, .ipa or zipped Xcode export",
+                        },
+                        "expected_package": {"type": "string"},
+                        "expected_version_code": {"type": "integer"},
+                        "play_version_codes": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                        },
+                        "min_target_sdk": {"type": "integer"},
+                        "expected_bundle_id": {"type": "string"},
+                        "expected_version": {"type": "string"},
+                        "expected_build": {"type": "string"},
+                    },
+                    "required": ["path"],
+                },
+            },
+            {
+                "name": "audit_expo_updates",
+                "description": "Check Expo OTA update config: runtimeVersion policy, updates.url, and per-profile channels in eas.json after `extends` (a profile without a channel gets no updates; one sharing production's channel sends test updates to store users).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "app_json": {
+                            "type": "string",
+                            "description": "Contents of app.json",
+                        },
+                        "eas_json": {
+                            "type": "string",
+                            "description": "Contents of eas.json",
+                        },
+                        "package_json": {
+                            "type": "string",
+                            "description": "Contents of package.json",
+                        },
+                    },
+                    "required": ["app_json"],
+                },
+            },
         ]
 
     def _bind_tool_handlers(self) -> Dict[str, Callable]:
@@ -201,9 +252,21 @@ When reviewing configs, always call out the exact key/line that's wrong and the 
             "app_store_submission_checklist": self._app_store_submission_checklist,
             "review_revenuecat_setup": self._review_revenuecat_setup,
             "audit_android_release": self._audit_android_release,
+            "audit_built_artifact": self._audit_built_artifact,
+            "audit_expo_updates": self._audit_expo_updates,
         }
 
     # ── Tool handlers ──────────────────────────────────────────────────
+
+    def _audit_built_artifact(self, path: str, **expected: Any) -> Dict[str, Any]:
+        """What a built .aab / .ipa / Xcode export really contains (see agents.artifact_audit)."""
+        return audit_artifact(path, **expected)
+
+    def _audit_expo_updates(
+        self, app_json: str, eas_json: str = "", package_json: str = ""
+    ) -> Dict[str, Any]:
+        """Expo OTA update reach: runtime version and channels."""
+        return audit_expo_updates(app_json, eas_json, package_json)
 
     def _audit_android_release(
         self, project_settings: str, **kwargs: Any
@@ -265,7 +328,8 @@ When reviewing configs, always call out the exact key/line that's wrong and the 
                 }
             )
         else:
-            prod = profiles["production"]
+            # The effective profile: `extends` can supply autoIncrement.
+            prod = resolve_eas_profile(config, "production")
             if not prod.get("autoIncrement"):
                 findings.append(
                     {

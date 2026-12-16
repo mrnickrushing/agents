@@ -364,11 +364,9 @@ def test_bundle_stamp_shapes_and_sha():
 
 
 def _aab(path, payload=b"dex"):
-    import zipfile
+    from tests.aab_fixture import write_aab
 
-    with zipfile.ZipFile(path, "w") as z:
-        z.writestr("base/manifest/AndroidManifest.xml", b"manifest")
-        z.writestr("base/dex/classes.dex", payload)
+    write_aab(path, payload=payload)
 
 
 def test_cli_bundle_flag_input_errors_and_verdict(tmp_path):

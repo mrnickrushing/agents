@@ -186,6 +186,18 @@ TEXT_EXTENSIONS = CODE_EXTENSIONS | {
     ".example",
     ".entitlements",
 }
+
+
+def _sibling_text(path: str, name: str) -> str:
+    """A file next to `path`, for checks that need its neighbours (app.json
+    with eas.json and package.json)."""
+    try:
+        with open(os.path.join(os.path.dirname(path), name), encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
 TEXT_BASENAMES = {
     "Dockerfile",
     "Procfile",
@@ -194,6 +206,7 @@ TEXT_BASENAMES = {
     "requirements.txt",
     "package.json",
     "eas.json",
+    "app.json",
     "codemagic.yaml",
     "codemagic.yml",
     ".env.example",
@@ -1320,6 +1333,17 @@ RULES: List[
         "stripe_billing",
         "audit_billing_security",
         lambda p, c: {"integration_code": c},
+    ),
+    (
+        "app.json",
+        r'"expo"\s*:',
+        "mobile_deploy",
+        "audit_expo_updates",
+        lambda p, c: {
+            "app_json": c,
+            "eas_json": _sibling_text(p, "eas.json"),
+            "package_json": _sibling_text(p, "package.json"),
+        },
     ),
     (
         "eas.json",
@@ -3106,6 +3130,27 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
         bundle_is_aab=bundle_valid,
     )
     report["bundle"] = stamp_path if check_bundle else None
+    if check_bundle and bundle_found and bundle_valid:
+        # The built bundle itself: its merged manifest is what ships.
+        from agents.artifact_audit import audit_aab
+
+        try:
+            stamped = json.loads(bundle_meta).get("versionCode")
+        except (ValueError, AttributeError):
+            stamped = None
+        built = audit_aab(
+            aab,
+            expected_package=report.get("package") or "",
+            expected_version_code=stamped if isinstance(stamped, int) else None,
+            play_version_codes=codes,
+            min_target_sdk=args.min_target_sdk or DEFAULT_MIN_TARGET_SDK,
+        )
+        report["artifact"] = {k: v for k, v in built.items() if k != "findings"}
+        report["findings"] += built["findings"]
+        for f in built["findings"]:
+            report["by_severity"][f["severity"]] = (
+                report["by_severity"].get(f["severity"], 0) + 1
+            )
 
     order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     threshold = order.get(args.fail_on, -1)
@@ -3134,6 +3179,62 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
         verdict = "READY" if not blocking else "NOT READY"
         print(f"\n{verdict} (fail-on {args.fail_on})")
 
+    if blocking:
+        raise SystemExit(1)
+
+
+def cmd_artifact_audit(args: argparse.Namespace) -> None:
+    """Check a built artifact (.aab, .ipa, or a zipped Xcode export) before it
+    is uploaded. Exit codes: 0 passes, 1 a finding at or above --fail-on,
+    2 bad input."""
+    from agents.artifact_audit import audit_artifact
+
+    if not os.path.isfile(args.path):
+        print(f"artifact-audit: no such file {args.path}", file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        codes = [
+            int(c) for c in (args.play_version_codes or "").split(",") if c.strip()
+        ]
+    except ValueError:
+        print("artifact-audit: --play-version-codes must be numbers", file=sys.stderr)
+        raise SystemExit(2)
+    expected: Dict[str, Any] = {
+        "expected_package": args.package or "",
+        "play_version_codes": codes,
+        "expected_bundle_id": args.bundle_id or "",
+        "expected_version": args.version or "",
+        "expected_build": args.build or "",
+    }
+    if args.version_code is not None:
+        expected["expected_version_code"] = args.version_code
+    if args.min_target_sdk:
+        expected["min_target_sdk"] = args.min_target_sdk
+    report = audit_artifact(args.path, **expected)
+    _print_gate(report, args, f"Artifact audit: {args.path}")
+
+
+def _print_gate(report: Dict[str, Any], args: argparse.Namespace, title: str) -> None:
+    order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    threshold = order.get(args.fail_on, -1)
+    blocking = [
+        f for f in report["findings"] if order.get(f["severity"], 9) <= threshold
+    ]
+    report["fail_on"] = args.fail_on
+    report["ready"] = not blocking
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(title)
+        print("  " + "   ".join(f"{k} {v}" for k, v in report["by_severity"].items()))
+        if not report["findings"]:
+            print("\nNo findings.")
+        for finding in report["findings"]:
+            print(f"\n[{finding['severity']}] {finding['rule']}")
+            print(f"  {finding['file']}")
+            print(f"  {finding['issue']}")
+            print(f"  fix: {finding['fix']}")
+        print(f"\n{'READY' if not blocking else 'NOT READY'} (fail-on {args.fail_on})")
     if blocking:
         raise SystemExit(1)
 
@@ -3472,6 +3573,32 @@ def main() -> None:
         help="Exit non-zero when a finding at or above this severity exists (default: HIGH)",
     )
     p_android.set_defaults(func=cmd_android_audit)
+
+    p_artifact = sub.add_parser(
+        "artifact-audit",
+        help="Check a built .aab / .ipa / zipped Xcode export before uploading (no API key required)",
+    )
+    p_artifact.add_argument("path", help="The artifact")
+    p_artifact.add_argument("--package", help="Expected Android package")
+    p_artifact.add_argument(
+        "--version-code", type=int, help="Expected Android versionCode"
+    )
+    p_artifact.add_argument(
+        "--play-version-codes", help="Comma-separated codes Play already has"
+    )
+    p_artifact.add_argument(
+        "--min-target-sdk", type=int, help="Play's target-API floor"
+    )
+    p_artifact.add_argument("--bundle-id", help="Expected iOS bundle id")
+    p_artifact.add_argument("--version", help="Expected iOS marketing version")
+    p_artifact.add_argument("--build", help="Expected iOS build number")
+    p_artifact.add_argument("--json", action="store_true", help="Emit raw JSON")
+    p_artifact.add_argument(
+        "--fail-on",
+        choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "never"],
+        default="HIGH",
+    )
+    p_artifact.set_defaults(func=cmd_artifact_audit)
 
     p_run = sub.add_parser("run", help="Invoke a single tool handler directly")
     p_run.add_argument("agent", choices=sorted(AGENTS))
