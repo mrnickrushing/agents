@@ -3048,6 +3048,7 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
         DEFAULT_MIN_TARGET_SDK,
         audit_android_release,
         collect_unity_project,
+        is_aab,
         sha256_of,
     )
 
@@ -3073,6 +3074,7 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
     stamp_path = args.bundle or inputs["_bundle_path"]
     bundle_meta, bundle_sha = "", ""
     bundle_found = None
+    bundle_valid = None
     if check_bundle and stamp_path:
         try:
             with open(stamp_path, encoding="utf-8") as fh:
@@ -3082,6 +3084,7 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
         aab = stamp_path[: -len(".json")] if stamp_path.endswith(".json") else ""
         bundle_found = bool(aab) and os.path.isfile(aab)
         if bundle_found:
+            bundle_valid = is_aab(aab)
             try:
                 bundle_sha = sha256_of(aab)
             except OSError as exc:
@@ -3100,6 +3103,7 @@ def cmd_android_audit(args: argparse.Namespace) -> None:
         bundle_sha256=bundle_sha,
         check_bundle=check_bundle,
         bundle_file_found=bundle_found,
+        bundle_is_aab=bundle_valid,
     )
     report["bundle"] = stamp_path if check_bundle else None
 

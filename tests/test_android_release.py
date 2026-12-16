@@ -363,31 +363,52 @@ def test_bundle_stamp_shapes_and_sha():
     assert "[]" and audit_android_release(GOOD_SETTINGS, games_json="[]")["findings"]
 
 
+def _aab(path, payload=b"dex"):
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("base/manifest/AndroidManifest.xml", b"manifest")
+        z.writestr("base/dex/classes.dex", payload)
+
+
 def test_cli_bundle_flag_input_errors_and_verdict(tmp_path):
-    root = _project(tmp_path)
-    stamp = root / "android" / "game.aab.json"
-    (root / "android" / "game.aab").write_bytes(b"bundle")
     import hashlib
 
+    root = _project(tmp_path)
+    stamp = root / "android" / "game.aab.json"
+    aab = root / "android" / "game.aab"
+    _aab(aab)
     stamp.write_text(
         json.dumps(
             {
                 "commit": "abc123",
                 "versionCode": 12,
-                "sha256": hashlib.sha256(b"bundle").hexdigest(),
+                "sha256": hashlib.sha256(aab.read_bytes()).hexdigest(),
             }
         )
     )
-    assert (
-        _cli(str(root), "--bundle", str(stamp), "--play-version-codes", "11").returncode
-        == 0
-    )
-    (root / "android" / "game.aab").write_bytes(b"replaced")
+    ok = _cli(str(root), "--bundle", str(stamp), "--play-version-codes", "11")
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    _aab(aab, b"replaced")
     swapped = _cli(
         str(root), "--bundle", str(stamp), "--play-version-codes", "11", "--json"
     )
     assert swapped.returncode == 1
     assert "bundle_sha256_mismatch" in _rules(json.loads(swapped.stdout))
+
+    aab.write_bytes(b"plain text")
+    stamp.write_text(
+        json.dumps(
+            {
+                "commit": "abc123",
+                "versionCode": 12,
+                "sha256": hashlib.sha256(b"plain text").hexdigest(),
+            }
+        )
+    )
+    fake = _cli(str(root), "--bundle", str(stamp), "--json")
+    assert fake.returncode == 1
+    assert "bundle_not_aab" in _rules(json.loads(fake.stdout))
 
     assert _cli(str(root), "--play-version-codes", "42,nope").returncode == 2
     assert _cli(str(root), "--bundle", str(root / "missing.json")).returncode == 2
@@ -515,3 +536,33 @@ def test_multi_declarator_constants_resolve():
     )
     second = "const int MinApi = 24, TargetApi = 36;\nPlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)TargetApi;\n"
     assert audit_android_release(auto, source_code=second)["findings"] == []
+
+
+def test_third_review_round():
+    template = 'PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.DefaultCompany.Game");'
+    assert "android_package_template" in _rules(
+        audit_android_release(GOOD_SETTINGS, source_code=template)
+    )
+    dead = (
+        "class B {\n  static void Unused() {\n"
+        "    PlayerSettings.Android.targetSdkVersion = (AndroidSdkVersions)36;\n  }\n}\n"
+    )
+    low = GOOD_SETTINGS.replace(
+        "AndroidTargetSdkVersion: 36", "AndroidTargetSdkVersion: 33"
+    )
+    assert "android_target_sdk_too_low" in _rules(
+        audit_android_release(low, source_code=dead)
+    )
+    called = dead + "class C { static void Go() { B.Unused(); } }"
+    assert "android_target_sdk_too_low" not in _rules(
+        audit_android_release(low, source_code=called)
+    )
+    sneaky = "PlayerSettings.Android.targetArchitectures = PlayerSettings.Android.targetArchitectures & ~AndroidArchitecture.ARM64;"
+    assert "android_arch_unresolved" in _rules(
+        audit_android_release(GOOD_SETTINGS, source_code=sneaky)
+    )
+    for bad in (0, -1, "\u00b2", 2100000001):
+        stamp = json.dumps({"commit": "abc", "versionCode": bad, "sha256": "x"})
+        assert "bundle_version_code_missing" in _rules(
+            audit_android_release(GOOD_SETTINGS, bundle_meta=stamp)
+        ), bad

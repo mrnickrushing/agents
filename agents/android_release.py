@@ -162,6 +162,46 @@ def _arch_includes_arm64(expr: str) -> Optional[bool]:
     return "ARM64" in names or "All" in names
 
 
+def _built_package(code: str) -> Optional[str]:
+    """The Android package a build script sets, when it can be read: a string
+    literal in the setter, or a string constant the setter names."""
+    m = re.search(
+        r"\bSetApplicationIdentifier\s*\(\s*(?:BuildTargetGroup\.Android|NamedBuildTarget\.Android|\w*android\w*)\s*,\s*(?:\"([^\"]+)\"|([A-Za-z_]\w*))\s*\)",
+        code,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    if m.group(1):
+        return m.group(1)
+    c = re.findall(rf'\bstring\s+{re.escape(m.group(2))}\s*=\s*"([^"]+)"', code)
+    return c[0] if len(set(c)) == 1 else None
+
+
+def _called(code: str, index: int) -> bool:
+    """Whether the method enclosing `index` is called (or is a Unity build
+    entry point). Unknown methods count as called, so this only removes
+    assignments in methods that are plainly dead."""
+    head = code[:index]
+    sigs = list(
+        re.finditer(
+            r"(?:\[[^\]]*\]\s*)*(?:(?:public|private|internal|protected|static)\s+)+[\w<>\[\],\s]+?\s+(\w+)\s*\([^;{)]*\)\s*\{",
+            head,
+        )
+    )
+    if not sigs:
+        return True
+    sig = sigs[-1]
+    name = sig.group(1)
+    if re.search(
+        r"\[(?:MenuItem|PostProcessBuild|InitializeOnLoad|RuntimeInitializeOnLoad)",
+        sig.group(0),
+    ):
+        return True
+    elsewhere = code[: sig.start()] + code[sig.end() :]
+    return bool(re.search(rf"\b{re.escape(name)}\b", elsewhere))
+
+
 def _check_project_settings(
     text: str, min_target_sdk: int, source_code: str = ""
 ) -> List[Dict[str, str]]:
@@ -169,6 +209,17 @@ def _check_project_settings(
     out: List[Dict[str, str]] = []
     code = _strip_comments(source_code)
     package_set_at_build = bool(_SETS_PACKAGE.search(code))
+    built_package = _built_package(code)
+    if built_package and _TEMPLATE_PACKAGE.search(built_package):
+        out.append(
+            _finding(
+                "HIGH",
+                "android_package_template",
+                "build script",
+                f"The build script sets the Android package to Unity's template id ({built_package})",
+                "Set the package registered in Play Console in the build script",
+            )
+        )
 
     package = _platform_value(text, "applicationIdentifier")
     if package and _TEMPLATE_PACKAGE.search(package) and not package_set_at_build:
@@ -206,7 +257,21 @@ def _check_project_settings(
 
     # Architectures: a readable build-script assignment decides; an unreadable
     # one leaves the committed value in force (and says so).
-    arch_overrides = [_arch_includes_arm64(e) for e in _SETS_ARCH.findall(code)]
+    arch_overrides = [
+        _arch_includes_arm64(m.group(1))
+        for m in _SETS_ARCH.finditer(code)
+        if _called(code, m.start())
+    ]
+    if any(v is None for v in arch_overrides):
+        out.append(
+            _finding(
+                "MEDIUM",
+                "android_arch_unresolved",
+                "build script",
+                "A build script assigns target architectures with an expression this audit can't read; it may drop ARM64",
+                "Assign a plain combination such as AndroidArchitecture.ARMv7 | AndroidArchitecture.ARM64",
+            )
+        )
     if any(v is False for v in arch_overrides):
         out.append(
             _finding(
@@ -234,7 +299,11 @@ def _check_project_settings(
             pass
 
     # Target API: only readable build-script values replace the committed one.
-    levels = [_resolve_int(expr, code) for expr in _SETS_TARGET_SDK.findall(code)]
+    levels = [
+        _resolve_int(m.group(1), code)
+        for m in _SETS_TARGET_SDK.finditer(code)
+        if _called(code, m.start())
+    ]
     readable = [lv for lv in levels if lv is not None]
     if any(lv is None for lv in levels):
         out.append(
@@ -455,6 +524,7 @@ def _check_bundle(
     where: str,
     strict: bool = False,
     bundle_file_found: Optional[bool] = None,
+    bundle_is_aab: Optional[bool] = None,
 ) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     try:
@@ -473,13 +543,12 @@ def _check_bundle(
         ]
 
     raw = meta.get("versionCode")
-    if isinstance(raw, bool):
-        code = None
-    elif isinstance(raw, int):
+    code = None
+    if isinstance(raw, int) and not isinstance(raw, bool):
         code = raw
-    elif isinstance(raw, str) and raw.strip().isdigit():
+    elif isinstance(raw, str) and re.fullmatch(r"[0-9]{1,10}", raw.strip()):
         code = int(raw.strip())
-    else:
+    if code is not None and not 1 <= code <= 2100000000:
         code = None
     on_play = [int(c) for c in play_version_codes]
     if code is None:
@@ -536,6 +605,16 @@ def _check_bundle(
                 "Rebuild with the project's android-build script",
             )
         )
+    elif strict and bundle_is_aab is False:
+        out.append(
+            _finding(
+                "HIGH",
+                "bundle_not_aab",
+                where,
+                "The file beside the stamp isn't an Android App Bundle (no base/manifest/AndroidManifest.xml inside a zip)",
+                "Rebuild with the project's android-build script",
+            )
+        )
     elif bundle_sha256 or strict:
         if not recorded:
             out.append(
@@ -589,6 +668,7 @@ def audit_android_release(
     bundle_sha256: str = "",
     check_bundle: bool = False,
     bundle_file_found: Optional[bool] = None,
+    bundle_is_aab: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Check a Unity game's Android release inputs. Every argument but the
     project settings is optional: a check runs only when its input is given.
@@ -624,6 +704,7 @@ def audit_android_release(
             "bundle stamp",
             strict=check_bundle,
             bundle_file_found=bundle_file_found,
+            bundle_is_aab=bundle_is_aab,
         )
     elif check_bundle:
         findings.append(
@@ -679,6 +760,18 @@ def sha256_of(path: str) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def is_aab(path: str) -> bool:
+    """Whether a file is an Android App Bundle: a zip with the base module's
+    manifest in it."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as z:
+            return "base/manifest/AndroidManifest.xml" in z.namelist()
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def collect_unity_project(root: str) -> Dict[str, Any]:
