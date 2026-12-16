@@ -2,9 +2,34 @@
 
 **AI agents for solo full-stack operators with OpenAI & Anthropic (Claude) support.**
 
-Twenty-seven specialized agents (130 tools total) that understand React/Node/Express, FastAPI, React Native/Expo, Unity and Godot games, Google Play and App Store Connect, Stripe, Railway, Roblox/Luau, infrastructure, compliance, supply-chain risk, and security hardening. Dual-provider support, Claude-powered UI generation, and a no-API-key CLI expose the deterministic checks directly.
+Twenty-seven specialized agents (132 tools total) that understand React/Node/Express, FastAPI, React Native/Expo, Unity and Godot games, Google Play and App Store Connect, Stripe, Railway, Roblox/Luau, infrastructure, compliance, supply-chain risk, and security hardening. Dual-provider support, Claude-powered UI generation, and a no-API-key CLI expose the deterministic checks directly.
 
 Built for the workflow at [Rushing Technologies](https://rushingtechnologies.com) — one person, every layer, real software that ships.
+
+## 🆕 Version 2.19.0 — game code review (Unity C#, Godot, Luau)
+
+`code_review` gains two deterministic tools, and `scan` and the PR review run
+them:
+
+- **`review_unity_csharp`**:
+  - Android/iOS native calls outside their `#if` guards (they throw in the
+    Editor and on the other platform).
+  - Events subscribed and never unsubscribed, and lambdas subscribed to
+    events (they can never be removed).
+  - Per-frame lookups, allocations and logging in `Update`.
+  - `async void`.
+  - Reflection by name that IL2CPP stripping breaks, unless a link.xml or
+    `[Preserve]` covers it.
+  - Whole saves stored in PlayerPrefs.
+- **`review_gdscript`**: Godot 3 syntax in a Godot 4 project, and node
+  lookups and awaits in `_process`.
+- **The PR review** has a new "game" reviewer. It runs these checks, and the
+  Luau analyzer's per-file rules, on each changed `.cs`/`.gd`/`.luau` file,
+  and comments only on changed lines.
+- **`scan`** skips engine-generated folders (`Library`, `Temp`, `Logs`,
+  `obj`, `.godot`) and, inside a Unity project, its platform exports and
+  vendored SDKs. A Unity project's scan went from over ten minutes to
+  seconds.
 
 ## 🆕 Version 2.18.0 — what actually ships
 

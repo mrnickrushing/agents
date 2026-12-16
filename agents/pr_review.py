@@ -443,7 +443,9 @@ _CODE_EXTS = (
         ".swift",
         ".php",
         ".cs",
+        ".gd",
         ".lua",
+        ".luau",
         ".sql",
     }
 )
@@ -1654,6 +1656,104 @@ def _test_corpus(context: ReviewContext) -> List[str]:
     return contents
 
 
+def _game_findings_on_changes(
+    raws: Sequence[Dict[str, Any]], file_diff: FileDiff
+) -> List[ReviewFinding]:
+    """Findings from a whole-file game check, kept only where the diff
+    changed lines (a review comments on the change, not the whole file)."""
+    changed = file_diff.changed_lines
+    findings = []
+    for raw in raws:
+        line = raw.get("line")
+        if isinstance(line, int) and changed and line not in changed:
+            continue
+        for finding in _findings_from_detector(
+            [raw], file_diff, reviewer="game", category="game", base_confidence=0.7
+        ):
+            if isinstance(line, int):
+                finding.line = line
+            findings.append(finding)
+    return findings
+
+
+def _nearest_in_repo(context: ReviewContext, path: str, name: str) -> str:
+    """The closest `name` at or above `path`'s folder in the repository."""
+    folder = os.path.dirname(path)
+    while True:
+        text = context.read_file(os.path.join(folder, name) if folder else name)
+        if text is not None:
+            return text
+        if not folder:
+            return ""
+        folder = os.path.dirname(folder)
+
+
+def _is_roblox(context: ReviewContext, source: str) -> bool:
+    if re.search(
+        r"\bgame:GetService\s*\(|\bInstance\.new\s*\(|\bscript\.Parent\b", source
+    ):
+        return True
+    for marker in ("default.project.json", "wally.toml", "aftman.toml", "rokit.toml"):
+        if context.read_file(marker) is not None:
+            return True
+    return False
+
+
+def review_game_code(context: ReviewContext) -> List[ReviewFinding]:
+    """Game reviewer — Unity C#, Godot GDScript and Roblox Luau, with the
+    deterministic checks in agents.game_code and agents.luau_static, run on
+    the changed file and reported on the changed lines."""
+    from agents.game_code import (
+        godot_major_version,
+        review_gdscript,
+        review_unity_csharp,
+    )
+
+    findings: List[ReviewFinding] = []
+    for file_diff in context.files:
+        if not _reviewable(file_diff, context.config):
+            continue
+        ext = file_diff.extension
+        if ext not in (".cs", ".gd", ".lua", ".luau"):
+            continue
+        # The whole changed file, so line numbers are the file's own and
+        # match the diff's changed lines. Without it, skip rather than guess.
+        source = context.read_file(file_diff.path)
+        if not source or not source.strip():
+            continue
+        raws: List[Dict[str, Any]] = []
+        try:
+            if ext == ".cs":
+                if not re.search(
+                    r"\bUnityEngine\b|\bMonoBehaviour\b|#if\s+UNITY_", source
+                ):
+                    continue
+                has_link = any(
+                    "link.xml" in files
+                    for _d, _s, files in os.walk(
+                        os.path.join(context.repo_path, "Assets")
+                    )
+                )
+                raws = review_unity_csharp(source, file_diff.path, has_link)["findings"]
+            elif ext == ".gd":
+                project = _nearest_in_repo(context, file_diff.path, "project.godot")
+                raws = review_gdscript(source, godot_major_version(project))["findings"]
+            else:
+                # Roblox rules only for Roblox code: plain Lua (a queue's
+                # :Remove(), a love2d game) isn't a Roblox Instance.
+                if not _is_roblox(context, source):
+                    continue
+                from agents.luau_static import FILE_RULES
+
+                for rule in FILE_RULES:
+                    raws.extend(dict(f) for f in rule(file_diff.path, source))
+        except Exception as exc:  # one bad file must not stop the review
+            logger.debug("Game check failed on %s: %s", file_diff.path, exc)
+            continue
+        findings.extend(_game_findings_on_changes(raws, file_diff))
+    return findings
+
+
 #: The swarm. Each member runs in parallel over the same review context.
 SWARM: Tuple[Tuple[str, Callable[[ReviewContext], List[ReviewFinding]]], ...] = (
     ("security", review_security),
@@ -1661,6 +1761,7 @@ SWARM: Tuple[Tuple[str, Callable[[ReviewContext], List[ReviewFinding]]], ...] = 
     ("impact", review_impact),
     ("conventions", review_conventions),
     ("performance", review_performance),
+    ("game", review_game_code),
     ("dependencies", review_dependencies),
     ("rules", review_rules),
     ("tests", review_tests),

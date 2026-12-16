@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rushingtech-agents"
-version = "2.18.0"
+version = "2.19.0"
 description = "AI agents for solo full-stack operators — security, billing, deploy, code review"
 readme = "README.md"
 requires-python = ">=3.11"

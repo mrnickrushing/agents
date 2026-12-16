@@ -1,5 +1,11 @@
 # Agent Development Status
 
+## ✅ COMPLETED (v2.19.0)
+
+- [x] Upgrade 7/10 — game code review: `review_unity_csharp` / `review_gdscript` (agents/game_code.py) in
+      code_review, scan routes for *.cs / *.gd, the PR review's "game" reviewer (C#, GDScript, Luau rules on
+      changed lines), engine-generated folders skipped by the scan walker
+
 ## ✅ COMPLETED (v2.18.0)
 
 - [x] Upgrade 1/10 — verify release artifacts: `agents artifact-audit` (.aab merged manifest via a protobuf
